@@ -1,10 +1,12 @@
 #include "pp2_fwd.hpp"
+#include "../distributed/sampling.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -37,6 +39,7 @@ struct Options {
   std::vector<std::vector<int>> prompts;
   int max_new_tokens = 4;
   int eos_token = -1;
+  pp2sampling::Config sampling;
   bool verify_prefill = false;
   bool batched_prefill = false;
   bool sliding_kv = false;
@@ -47,9 +50,12 @@ void usage(FILE* out) {
   std::fprintf(out,
     "Usage: hermes_generate --model FILE.gguf --prompt-ids ID[,ID...] "
     "[--prompt-ids ID[,ID...]] [--max-new-tokens N] [--eos-token ID] "
+    "[--temperature T] [--top-k K] [--top-p P] [--seed N] "
     "[--verify-prefill] [--batched-prefill] [--sliding-kv] "
     "[--dump-logits-dir EXISTING_DIRECTORY]\n"
-    "Greedy PP2 token-ID generation. EOS defaults to GGUF metadata.\n"
+    "Target-only PP2 token-ID generation; greedy by default, MTP off.\n"
+    "Sampling: temperature 0..2, top-k 0..248320, top-p (0,1], seed >=0.\n"
+    "EOS defaults to GGUF metadata.\n"
     "Each prompt gets fresh decode state. Context limit: 8192 tokens.\n"
     "Default seed runs decode_step per token (sequential T=1).\n"
     "--batched-prefill seeds the persistent decode state with one T<=64 PP2 prefill;\n"
@@ -63,7 +69,7 @@ void usage(FILE* out) {
     "BF16 prefill, packed4 GEMV and L26 debug modes. Experimental only.\n"
     "Chunked prefill and MTP are not supported by this path.\n"
     "Optional logits dump creates prompt_<index>_step_<index>.f32 files;\n"
-    "step 0 is post-seed logits for the first greedy generated token.\n");
+    "step 0 is post-seed logits for the first generated target token.\n");
 }
 
 bool dump_logits(const std::string& dir, std::size_t prompt_index, int step,
@@ -129,6 +135,19 @@ bool parse_int(std::string_view s, int& value) {
   return ec == std::errc{} && end == s.data() + s.size();
 }
 
+bool parse_uint64(std::string_view s, std::uint64_t& value) {
+  if(s.empty()) return false;
+  auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+  return ec == std::errc{} && end == s.data() + s.size();
+}
+
+bool parse_double(std::string_view s, double& value) {
+  if(s.empty()) return false;
+  auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value,
+                                  std::chars_format::general);
+  return ec == std::errc{} && end == s.data() + s.size();
+}
+
 bool parse_ids(std::string_view text, std::vector<int>& ids) {
   if(text.empty()) return false;
   while(!text.empty()) {
@@ -177,6 +196,34 @@ bool parse_options(int argc, char** argv, Options& opts) {
         std::fprintf(stderr, "ERROR: eos-token must be in 0..%d\n", kVocab - 1);
         return false;
       }
+    } else if(arg == "--temperature") {
+      if(!parse_double(value, opts.sampling.temperature) ||
+         !std::isfinite(opts.sampling.temperature) ||
+         opts.sampling.temperature < 0.0 || opts.sampling.temperature > 2.0) {
+        std::fprintf(stderr, "ERROR: temperature must be finite and in 0..2\n");
+        return false;
+      }
+    } else if(arg == "--top-k") {
+      std::uint64_t top_k = 0;
+      if(!parse_uint64(value, top_k) || top_k > kVocab) {
+        std::fprintf(stderr, "ERROR: top-k must be in 0..%d\n", kVocab);
+        return false;
+      }
+      opts.sampling.top_k = static_cast<std::size_t>(top_k);
+    } else if(arg == "--top-p") {
+      if(!parse_double(value, opts.sampling.top_p) ||
+         !std::isfinite(opts.sampling.top_p) ||
+         opts.sampling.top_p <= 0.0 || opts.sampling.top_p > 1.0) {
+        std::fprintf(stderr, "ERROR: top-p must be finite and in (0,1]\n");
+        return false;
+      }
+    } else if(arg == "--seed") {
+      std::uint64_t seed = 0;
+      if(!parse_uint64(value, seed)) {
+        std::fprintf(stderr, "ERROR: seed must be a non-negative integer\n");
+        return false;
+      }
+      opts.sampling.seed = seed;
     } else {
       std::fprintf(stderr, "ERROR: unknown option: %.*s\n", (int)arg.size(), arg.data());
       return false;
@@ -388,13 +435,6 @@ int main(int argc, char** argv) {
     const auto seed_ended = std::chrono::steady_clock::now();
 
     if(opts.verify_prefill) {
-      double max_abs = 0.0, mean_abs = 0.0;
-      for(int i = 0; i < kVocab; ++i) {
-        const double delta = std::abs((double)logits[(std::size_t)i] - reference[(std::size_t)i]);
-        max_abs = std::max(max_abs, delta);
-        mean_abs += delta;
-      }
-      mean_abs /= kVocab;
       int decode_top = -1, prefill_top = -1;
       if(!argmax(logits, decode_top, err) || !argmax(reference, prefill_top, err)) {
         std::fprintf(stderr, "ERROR: prompt %zu prefill compare failed: %s\n", pi, err.c_str());
@@ -402,6 +442,13 @@ int main(int argc, char** argv) {
         pp2::free_all();
         return 1;
       }
+      double max_abs = 0.0, mean_abs = 0.0;
+      for(int i = 0; i < kVocab; ++i) {
+        const double delta = std::abs((double)logits[(std::size_t)i] - reference[(std::size_t)i]);
+        max_abs = std::max(max_abs, delta);
+        mean_abs += delta;
+      }
+      mean_abs /= kVocab;
       std::fprintf(stderr, "VERIFY prompt=%zu full_prefill max_abs=%.6g mean_abs=%.6g argmax=%d/%d %s\n",
         pi, max_abs, mean_abs, decode_top, prefill_top,
         max_abs <= 2e-3 && decode_top == prefill_top ? "PASS" : "FAIL");
@@ -414,12 +461,20 @@ int main(int argc, char** argv) {
 
     std::vector<int> generated;
     generated.reserve((std::size_t)opts.max_new_tokens);
+    pp2sampling::State sampling_state;
     std::string stop_reason = "length";
     const auto generation_started = std::chrono::steady_clock::now();
     for(int step = 0; step < opts.max_new_tokens; ++step) {
       int next = -1;
-      if(!argmax(logits, next, err)) {
-        std::fprintf(stderr, "ERROR: prompt %zu greedy selection failed: %s\n", pi, err.c_str());
+      bool selected = false;
+      if(logits.size() != (std::size_t)kVocab) {
+        err = "unexpected logits size";
+      } else {
+        selected = pp2sampling::select(logits, opts.sampling, sampling_state,
+                                       next, err);
+      }
+      if(!selected) {
+        std::fprintf(stderr, "ERROR: prompt %zu token selection failed: %s\n", pi, err.c_str());
         pp2::decode_free(state);
         pp2::free_all();
         return 1;

@@ -30,9 +30,32 @@ target_include_directories(hermes_gguf PUBLIC model/include)
 add_executable(gguf_dump tools/gguf_dump.cpp)
 target_link_libraries(gguf_dump PRIVATE hermes_gguf)
 enable_testing()
+add_executable(test_sampling distributed/tests/test_sampling.cpp)
+target_include_directories(test_sampling PRIVATE distributed)
+add_test(NAME sampling_cpu COMMAND test_sampling)
+set_tests_properties(sampling_cpu PROPERTIES TIMEOUT 60 LABELS "cpu-only;no-gpu")
 # These tests are host-only and never initialize a CUDA model. Keep the full
 # checkpoint / multi-GPU gates opt-in and outside automatic CTest discovery.
-find_package(Python3 COMPONENTS Interpreter QUIET)
+# Unknown forward sources must never bypass their tracer provenance guard by
+# omitting Python or by configuring without the host test suite. Version a new
+# source/test pair explicitly before allowing it through this build contract.
+file(SHA256 "${CMAKE_SOURCE_DIR}/distributed/pp2_fwd.cu" HERMES_PP2_FWD_SOURCE_SHA)
+set(HERMES_PP2_FWD_OLD_SHA
+  "6faccbda1aaf568deb7767393a53c5ea89a025a97fbc9746a0fc97a61e29469e")
+set(HERMES_PP2_FWD_LASTLOGITS_SHA
+  "31fac23561ee1d3f05a46253692c6ce99e4b9b6409c285d2863366bf756e250d")
+set(HERMES_PP2_FWD_UPLOAD_ROLLBACK_SHA
+  "405c15c5c125b0784b3bb7b59b23e3838c4207863d15b4283c791996b84020f0")
+set(HERMES_PP2_FWD_SYNC_ERROR_GUARD_SHA
+  "da1d95bf84ebffd7e3370b036c748342661ae20f59638aa0a44664f516810638")
+if(NOT HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_OLD_SHA AND
+   NOT HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_LASTLOGITS_SHA AND
+   NOT HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_UPLOAD_ROLLBACK_SHA AND
+   NOT HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_SYNC_ERROR_GUARD_SHA)
+  message(FATAL_ERROR
+    "PP2 forward source has no versioned layer-zero tracer contract; numerical admission is BLOCKED")
+endif()
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if(Python3_Interpreter_FOUND)
   add_test(NAME logit_comparator_cpu
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/compare_fp32_logits.py --self-test)
@@ -90,6 +113,12 @@ if(Python3_Interpreter_FOUND)
 endif()
 add_executable(test_gguf_synth model/tests/test_gguf_synth.cpp)
 target_link_libraries(test_gguf_synth PRIVATE hermes_gguf)
+# Keep the fixture's assertions active in Release builds.
+if(MSVC)
+  target_compile_options(test_gguf_synth PRIVATE /UNDEBUG)
+else()
+  target_compile_options(test_gguf_synth PRIVATE -UNDEBUG)
+endif()
 add_test(NAME gguf_synth COMMAND test_gguf_synth)
 # kernels (SM120a, CUDA 12.8+/13.2)
 add_library(hermes_kernels STATIC
@@ -308,6 +337,10 @@ add_executable(test_generate_sliding_kv_host
   tools/hermes_generate.cpp
   tools/tests/mock_generate_sliding_backend_cpu.cpp)
 target_include_directories(test_generate_sliding_kv_host PRIVATE distributed)
+add_executable(test_generate_sampling_host
+  tools/hermes_generate.cpp
+  tools/tests/mock_generate_sampling_cpu.cpp)
+target_include_directories(test_generate_sampling_host PRIVATE distributed)
 if(UNIX)
   add_executable(test_generate_logits_dump_atomic_host
     tools/tests/test_generate_logits_dump_atomic_cpu.cpp
@@ -322,7 +355,15 @@ set(HERMES_HOST_SCHED_TESTS
   test_ready_observability_optin_scheduler
   test_ready_terminal_exception_id_copy
   test_ready_fairness_credits_cpu
-  test_ready_callback_delivery_hol_cpu)
+  test_ready_callback_delivery_hol_cpu
+  test_sampling_scheduler)
+# This hardening fixture belongs to the versioned integrated PP2 source;
+# the immutable d680 baseline predates both the fixture and the ID fence.
+if(HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_LASTLOGITS_SHA OR
+   HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_UPLOAD_ROLLBACK_SHA OR
+   HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_SYNC_ERROR_GUARD_SHA)
+  list(APPEND HERMES_HOST_SCHED_TESTS test_callback_retire_shutdown_cpu)
+endif()
 foreach(host_scheduler_test IN LISTS HERMES_HOST_SCHED_TESTS)
   add_executable(host_${host_scheduler_test}
     distributed/tests/pp2_batch_cpu_only.cpp
@@ -334,8 +375,16 @@ foreach(host_scheduler_test IN LISTS HERMES_HOST_SCHED_TESTS)
   add_test(NAME host_${host_scheduler_test}
     COMMAND host_${host_scheduler_test})
   set_tests_properties(host_${host_scheduler_test} PROPERTIES TIMEOUT 60)
+  if(host_scheduler_test STREQUAL "test_callback_retire_shutdown_cpu")
+    # This independent mutation fixture reads the exact source being tested.
+    set_tests_properties(host_${host_scheduler_test}
+      PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  endif()
 endforeach()
 if(Python3_Interpreter_FOUND)
+  add_test(NAME sampling_wiring_cpu COMMAND
+    ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/distributed/tests/test_sampling_wiring_cpu.py)
+  set_tests_properties(sampling_wiring_cpu PROPERTIES TIMEOUT 60 LABELS "cpu-only;source-contract;no-gpu")
   add_test(NAME generate_batched_args_cpu COMMAND
     ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/test_generate_args_cpu.py
     $<TARGET_FILE:hermes_generate>)
@@ -350,6 +399,11 @@ if(Python3_Interpreter_FOUND)
       ${CMAKE_SOURCE_DIR}/tools/tests/test_generate_sliding_kv_args_cpu.py
       $<TARGET_FILE:test_generate_sliding_kv_host>)
   set_tests_properties(generate_sliding_kv_args_host_cpu PROPERTIES TIMEOUT 120)
+  add_test(NAME generate_sampling_host_cpu
+    COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_SOURCE_DIR}/tools/tests/test_generate_sampling_cpu.py
+      $<TARGET_FILE:test_generate_sampling_host>)
+  set_tests_properties(generate_sampling_host_cpu PROPERTIES TIMEOUT 60 LABELS "cpu-only;no-gpu")
   # Reproducible host/source guards; none executes a CUDA kernel or grants a
   # deployment lease. The external authority witness uses SYNTHETIC issuers.
   add_test(NAME host_prefill_chunk_stream_barrier_cpu
@@ -367,16 +421,55 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME host_authority_ingress_composition_cpu
     COMMAND ${Python3_EXECUTABLE} -B -m unittest -v
       ops.tests.test_authority_ingress_composition_cpu)
-  add_test(NAME host_postffn_scratch_source_cpu
-    COMMAND ${Python3_EXECUTABLE} -B -m unittest -v
-      experiments.tests.test_layer0_postffn_scratch_capture_source_cpu)
+  # The older layer-zero tracer is deliberately pinned to the exact forward
+  # source in d680efc. Do not silently rebase its physical provenance when
+  # the experimental last-logits prefill changes the CUDA translation unit.
+  # Register a separate strict source-version compatibility witness instead.
+  # Neither branch constitutes an independent numerical oracle.
+  if(HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_OLD_SHA)
+    add_test(NAME host_postffn_scratch_source_cpu
+      COMMAND ${Python3_EXECUTABLE} -B -m unittest -v
+        experiments.tests.test_layer0_postffn_scratch_capture_source_cpu)
+    set(HERMES_POSTFFN_HOST_SOURCE_TEST host_postffn_scratch_source_cpu)
+  elseif(HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_LASTLOGITS_SHA OR
+         HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_UPLOAD_ROLLBACK_SHA OR
+         HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_SYNC_ERROR_GUARD_SHA)
+    add_test(NAME host_postffn_lastlogits_versioned_source_cpu
+      COMMAND ${Python3_EXECUTABLE} -B -m unittest -v
+        experiments.tests.test_postffn_lastlogits_source_compat_cpu)
+    add_test(NAME host_prefill_last_logits_adapter_cpu
+      COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/distributed/tests/test_prefill_last_logits_adapter_cpu.py)
+    set_tests_properties(host_prefill_last_logits_adapter_cpu PROPERTIES
+      TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      LABELS "cpu-only;source-contract;no-gpu")
+    add_test(NAME host_prefill_last_logits_source_cpu
+      COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/distributed/tests/test_prefill_last_logits_source_cpu.py)
+    set_tests_properties(host_prefill_last_logits_source_cpu PROPERTIES
+      TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      LABELS "cpu-only;source-contract;no-gpu")
+    set(HERMES_POSTFFN_HOST_SOURCE_TEST host_postffn_lastlogits_versioned_source_cpu)
+    if(HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_UPLOAD_ROLLBACK_SHA OR
+       HERMES_PP2_FWD_SOURCE_SHA STREQUAL HERMES_PP2_FWD_SYNC_ERROR_GUARD_SHA)
+      add_test(NAME host_pp2_upload_cpu
+        COMMAND ${Python3_EXECUTABLE} -B
+          ${CMAKE_SOURCE_DIR}/distributed/tests/test_pp2_upload_cpu.py)
+      set_tests_properties(host_pp2_upload_cpu PROPERTIES
+        TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "cpu-only;source-contract;no-gpu")
+    endif()
+  else()
+    message(FATAL_ERROR
+      "PP2 forward source has no strict versioned layer-zero tracer contract; numerical admission remains BLOCKED")
+  endif()
   set_tests_properties(
     host_prefill_chunk_stream_barrier_cpu
     host_async_stream_contract_cpu
     host_external_authority_staging_cpu
     host_ingress_attestation_staging_cpu
     host_authority_ingress_composition_cpu
-    host_postffn_scratch_source_cpu
+    ${HERMES_POSTFFN_HOST_SOURCE_TEST}
     PROPERTIES TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
       LABELS "cpu-only;source-contract;no-gpu")
   if(UNIX)
@@ -440,6 +533,12 @@ add_executable(test_mtp_rollback_cpu
 target_link_libraries(test_mtp_rollback_cpu PRIVATE Threads::Threads)
 add_test(NAME mtp_rollback_cpu COMMAND test_mtp_rollback_cpu)
 set_tests_properties(mtp_rollback_cpu PROPERTIES TIMEOUT 60)
+if(UNIX)
+  add_test(NAME mtp_generate_verification_cpu
+    COMMAND ${CMAKE_COMMAND} -E env "CXX=${CMAKE_CXX_COMPILER}"
+      ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/tests/test_mtp_generate_verification_cpu.py)
+  set_tests_properties(mtp_generate_verification_cpu PROPERTIES TIMEOUT 120 LABELS "cpu-only;no-gpu")
+endif()
 add_executable(test_mtp_gpu distributed/test_mtp_gpu.cu)
 target_link_libraries(test_mtp_gpu PRIVATE hermes_mtp)
 if(HERMES_REGISTER_GPU_TESTS)

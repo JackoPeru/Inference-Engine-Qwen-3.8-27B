@@ -3,6 +3,7 @@
 // Parallelo: N host threads su pp2::decode_step (overlap reale GPU0/GPU1,
 // xfer pinned reso thread-safe da mutex in pp2_fwd.cu).
 #include "pp2_batch.hpp"
+#include "sampling.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -223,6 +224,7 @@ struct ContinuousScheduler::Job {
   bool ready_step_in_flight = false;
   std::size_t prompt_consumed = 0;
   std::vector<int> generated;
+  pp2sampling::State sampling_state;
   std::string error;
   void* state = nullptr; // exclusively owned by the scheduler pump
   // Only read/written under callback_mutex_. These are independent of GPU
@@ -234,6 +236,13 @@ struct ContinuousScheduler::Job {
   // backend past an unconsumed admitted/token callback, preserving the
   // serving layer's ability to cancel it on SSE backpressure.
   std::atomic<unsigned> callback_unconsumed{0};
+  // The terminal may have been committed before its host callback even
+  // entered the bounded mailbox. Keep this ID reserved until the terminal
+  // producer returned AND every queued/running callback for this incarnation
+  // has acknowledged or been fail-closed. These flags use mutex_ only.
+  bool terminal_id_fenced = false;
+  bool terminal_emit_finished = false;
+  bool retire_after_terminal_ack = false;
   // Only read/written under mutex_; a successful final token is not a
   // completed terminal until the consumer callback has had a chance to
   // cancel. The pump, never the callback thread, closes DecodeState.
@@ -435,7 +444,17 @@ void ContinuousScheduler::trim_finished_locked() {
   while (finished_order_.size() > config_.max_retained) {
     auto id = std::move(finished_order_.front());
     finished_order_.pop_front();
-    jobs_.erase(id);
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) continue;
+    if (config_.enable_ready_callback_delivery &&
+        it->second->terminal_id_fenced) {
+      // Retention bounds cannot evict a still-delivering terminal ID:
+      // otherwise a reused ID could consume the old in-flight event.
+      // Deferral holds only one existing jobs_ entry, no new allocation.
+      it->second->retire_after_terminal_ack = true;
+      continue;
+    }
+    jobs_.erase(it);
   }
 }
 
@@ -465,7 +484,12 @@ void ContinuousScheduler::forget_unretained(
   try {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto it = jobs_.find(job->request.id);
-    if (it != jobs_.end() && it->second == job) jobs_.erase(it);
+    if (it != jobs_.end() && it->second == job) {
+      if (config_.enable_ready_callback_delivery && job->terminal_id_fenced)
+        job->retire_after_terminal_ack = true;
+      else
+        jobs_.erase(it);
+    }
   } catch (...) {
     // Emergency cleanup cannot make another allocation or throw.
   }
@@ -616,7 +640,46 @@ void ContinuousScheduler::callback_worker_loop() noexcept {
         callback_drained_cv_.notify_all();
     }
     callback_cv_.notify_all();
+    // Shutdown/poison can finish a job while an older admitted/token event
+    // is running. This last callback also needs to clear the terminal ID
+    // tombstone after a dropped terminal has been emergency-notified.
+    acknowledge_terminal_if_drained(job);
   }
+}
+
+// The async callback worker NEVER holds callback_mutex_ while acquiring
+// mutex_. The atomic outstanding count is incremented before queue publish
+// and decremented only after callback return or fail-closed queue removal.
+// A producer calls terminal_emit_returned() after its FINAL post attempt,
+// so zero cannot be mistaken for the gap before terminal enqueue.
+void ContinuousScheduler::acknowledge_terminal_if_drained(
+    const std::shared_ptr<Job>& job) noexcept {
+  if (!config_.enable_ready_callback_delivery ||
+      job->callback_unconsumed.load(std::memory_order_acquire) != 0) return;
+  try {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!job->terminal_id_fenced || !job->terminal_emit_finished ||
+        job->callback_unconsumed.load(std::memory_order_acquire) != 0) return;
+    job->terminal_id_fenced = false;
+    if (!job->retire_after_terminal_ack) return;
+    const auto it = jobs_.find(job->request.id);
+    if (it != jobs_.end() && it->second == job) jobs_.erase(it);
+  } catch (...) {
+    // Never clear the fence on a failed synchronization: retaining an ID
+    // fails closed and is safer than allowing an old event to be misrouted.
+  }
+}
+
+void ContinuousScheduler::terminal_emit_returned(
+    const std::shared_ptr<Job>& job) noexcept {
+  if (!config_.enable_ready_callback_delivery) return;
+  try {
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      job->terminal_emit_finished = true;
+    }
+    acknowledge_terminal_if_drained(job);
+  } catch (...) {}
 }
 
 void ContinuousScheduler::stop_callback_workers() {
@@ -653,6 +716,11 @@ SubmitResult ContinuousScheduler::enqueue(ScheduledRequest request,
       std::any_of(request.prompt.begin(), request.prompt.end(), [this](int t) {
         return t < 0 || t >= config_.vocab_size;
       })) return invalid();
+  std::string sampling_error;
+  const auto vocab_size = config_.vocab_size > 0
+      ? static_cast<std::size_t>(config_.vocab_size) : 0;
+  if (!pp2sampling::validate(request.sampling, vocab_size, sampling_error))
+    return invalid();
 
   int capacity = static_cast<int>(request.prompt.size()) +
                  request.max_new_tokens - 1;
@@ -706,6 +774,7 @@ bool ContinuousScheduler::cancel(const std::string& id) {
     if (queued != waiting_.end()) {
       waiting_.erase(queued);
       job->status = JobStatus::cancelled;
+      if (config_.enable_ready_callback_delivery) job->terminal_id_fenced = true;
       ++counters_.cancelled_total;
       retained = retain_finished_locked(job);
       immediate = job;
@@ -715,6 +784,7 @@ bool ContinuousScheduler::cancel(const std::string& id) {
   // An opening or active request is reaped by the pump after the backend call.
   if (immediate) {
     emit_event(immediate, EventKind::terminal);
+    terminal_emit_returned(immediate);
     if (!retained) forget_unretained(immediate);
     if (config_.enable_ready_callback_delivery) {
       {
@@ -740,7 +810,15 @@ bool ContinuousScheduler::retire(const std::string& id) {
   std::lock_guard<std::mutex> guard(mutex_);
   auto it = jobs_.find(id);
   if (it == jobs_.end() || !closed(it->second->status)) return false;
-  jobs_.erase(it);
+  if (config_.enable_ready_callback_delivery &&
+      it->second->terminal_id_fenced) {
+    // Keep a tombstone until the producer returned and the final callback
+    // (or emergency poison) is acknowledged. A successful retire request
+    // does NOT make the same ID immediately reusable in this opt-in mode.
+    it->second->retire_after_terminal_ack = true;
+  } else {
+    jobs_.erase(it);
+  }
   finished_order_.erase(std::remove(finished_order_.begin(), finished_order_.end(), id),
                         finished_order_.end());
   return true;
@@ -868,6 +946,7 @@ void ContinuousScheduler::finish(const std::shared_ptr<Job>& job, JobStatus stat
     if (closed(job->status)) return;
     waiting_.erase(std::remove(waiting_.begin(), waiting_.end(), job), waiting_.end());
     running_.erase(std::remove(running_.begin(), running_.end(), job), running_.end());
+    if (config_.enable_ready_callback_delivery) job->terminal_id_fenced = true;
     // All fallible metadata work precedes raw-state ownership transfer.
     // Failed error text can be dropped; terminal status must remain visible.
     try {
@@ -892,6 +971,7 @@ void ContinuousScheduler::finish(const std::shared_ptr<Job>& job, JobStatus stat
   }
   if (state) backend_.close(state);
   emit_event(job, EventKind::terminal);
+  terminal_emit_returned(job);
   if (!retained) forget_unretained(job);
 }
 
@@ -1021,16 +1101,10 @@ void ContinuousScheduler::promote(std::size_t& remaining_admissions,
           continue;
         }
         int best_id = -1;
-        float best = -std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < last_logits.size(); ++i) {
-          if (!std::isfinite(last_logits[i])) { best_id = -1; break; }
-          if (last_logits[i] > best) {
-            best = last_logits[i];
-            best_id = static_cast<int>(i);
-          }
-        }
-        if (best_id < 0) {
-          finish(job, JobStatus::failed, "PP2 seeded prefill invalid/nonfinite logits");
+        if (!pp2sampling::select(last_logits, job->request.sampling,
+                                 job->sampling_state, best_id, prefill_error)) {
+          finish(job, JobStatus::failed,
+                 "PP2 seeded prefill invalid logits: " + prefill_error);
           continue;
         }
         {
@@ -1153,12 +1227,10 @@ std::size_t ContinuousScheduler::tick(SchedulerClock::time_point now) {
       continue;
     }
     int best_id = -1;
-    float best = -std::numeric_limits<float>::infinity();
-    for (size_t i = 0; i < logits.size(); ++i) {
-      if (!std::isfinite(logits[i])) { best_id = -1; error = "non-finite logit"; break; }
-      if (logits[i] > best) { best = logits[i]; best_id = static_cast<int>(i); }
-    }
-    if (best_id < 0) {
+    const bool produces_token = static_cast<std::size_t>(position) + 1 >= job->request.prompt.size();
+    // Validate intermediate logits without drawing from the request's RNG.
+    if (!pp2sampling::select(logits, produces_token ? job->request.sampling : pp2sampling::Config{},
+                             job->sampling_state, best_id, error)) {
       finish(job, JobStatus::failed, "invalid logits: " + error);
       continue;
     }
@@ -1540,19 +1612,9 @@ std::size_t ContinuousScheduler::tick_ready(
       continue;
     }
     int best_id = -1;
-    float best = -std::numeric_limits<float>::infinity();
-    for (std::size_t i = 0; i < work.logits.size(); ++i) {
-      if (!std::isfinite(work.logits[i])) {
-        best_id = -1;
-        work.error = "non-finite logit";
-        break;
-      }
-      if (work.logits[i] > best) {
-        best = work.logits[i];
-        best_id = static_cast<int>(i);
-      }
-    }
-    if (best_id < 0) {
+    const bool produces_token = work.job->prompt_consumed + 1 >= work.job->request.prompt.size();
+    if (!pp2sampling::select(work.logits, produces_token ? work.job->request.sampling : pp2sampling::Config{},
+                             work.job->sampling_state, best_id, work.error)) {
       finish(work.job, JobStatus::failed, "invalid ready logits: " + work.error);
       continue;
     }
@@ -1751,19 +1813,9 @@ std::size_t ContinuousScheduler::tick_parallel(
         continue;
       }
       int best_id = -1;
-      float best = -std::numeric_limits<float>::infinity();
-      for (std::size_t i = 0; i < work.logits.size(); ++i) {
-        if (!std::isfinite(work.logits[i])) {
-          best_id = -1;
-          work.error = "non-finite logit";
-          break;
-        }
-        if (work.logits[i] > best) {
-          best = work.logits[i];
-          best_id = static_cast<int>(i);
-        }
-      }
-      if (best_id < 0) {
+      const bool produces_token = static_cast<std::size_t>(work.position) + 1 >= work.job->request.prompt.size();
+      if (!pp2sampling::select(work.logits, produces_token ? work.job->request.sampling : pp2sampling::Config{},
+                               work.job->sampling_state, best_id, work.error)) {
         finish(work.job, JobStatus::failed, "invalid logits: " + work.error);
         continue;
       }
@@ -1822,13 +1874,26 @@ void ContinuousScheduler::shutdown() {
   }
   {
     std::lock_guard<std::mutex> pump(pump_mutex_);
-    std::vector<std::shared_ptr<Job>> jobs;
+#ifdef HERMES_ADMISSION_CPU_ONLY
+    try {
+      if (config_.shutdown_before_cleanup) config_.shutdown_before_cleanup();
+    } catch (...) {
+      // Simulate host OOM before the terminal sweep. The real bounded
+      // snapshot below makes no heap allocations and must still run.
+    }
+#endif
+    // max_active <= 16, max_queued <= 32 (validated in constructor).
+    // A throwing std::vector::insert used to escape ~ContinuousScheduler()
+    // and terminate the process before callback workers could be joined.
+    std::array<std::shared_ptr<Job>, 16 + 32> jobs{};
+    std::size_t count = 0;
     {
       std::lock_guard<std::mutex> guard(mutex_);
-      jobs.insert(jobs.end(), waiting_.begin(), waiting_.end());
-      jobs.insert(jobs.end(), running_.begin(), running_.end());
+      for (const auto& job : waiting_) jobs[count++] = job;
+      for (const auto& job : running_) jobs[count++] = job;
     }
-    for (const auto& job : jobs) finish(job, JobStatus::cancelled);
+    for (std::size_t i = 0; i < count; ++i)
+      finish(jobs[i], JobStatus::cancelled);
   }
   if (config_.enable_ready_callback_delivery) {
     // The single pump is stopped and joined. Queued cancellation may have
@@ -1922,14 +1987,17 @@ PrefillResult PP2StepBackend::prefill(void* state,
     return PrefillResult::failed;
   }
   pp2::Stats stats;
-  const std::vector<float> full =
-      pp2::prefill_into_decode_state(prompt, ds, stats, error);
+  // Explicit seeded-state opt-in: the lower PP2 API commits the same S/CS/KV
+  // caches but materializes only the final token's VOC logits. In
+  // particular, do not allocate T*VOC and then slice/copy its last row.
+  std::vector<float> final =
+      pp2::prefill_into_decode_state_last_logits(prompt, ds, stats, error);
   constexpr size_t VOC = 248320u;
-  if (full.size() != prompt.size() * VOC) {
+  if (final.size() != VOC) {
     if (error.empty()) error = "seeded prefill returned incomplete logits";
     return PrefillResult::failed;
   }
-  last_logits.assign(full.end() - VOC, full.end());
+  last_logits = std::move(final);
   return PrefillResult::seeded;
 }
 

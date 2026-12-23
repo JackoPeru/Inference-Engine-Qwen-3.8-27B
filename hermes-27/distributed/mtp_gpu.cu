@@ -5,10 +5,12 @@
 #include "pp2_fwd.hpp"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <climits>
+#include <new>
 
 namespace mtp_gpu {
 
@@ -199,8 +201,9 @@ void free_state(MtpState& st){
 
 static inline float bf2f_cpu(uint16_t b){ uint32_t u=(uint32_t)b<<16; float f; memcpy(&f,&u,4); return f; }
 
-std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long pos,
-                              std::string& err){
+static std::vector<float> draft_step_impl(const float* h_last, int tok, MtpState& st,
+                                          long pos, std::string& err,
+                                          std::vector<float>* nextn_hidden_out){
   std::lock_guard<std::mutex> lock(st.mutex);
   err.clear();
   if(!st.inited){ err="mtp not inited"; return {}; }
@@ -262,7 +265,7 @@ std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long p
         *d_h2=nullptr,*d_gg=nullptr,*d_uu=nullptr,*d_hid=nullptr,*d_down=nullptr,
         *d_xn=nullptr,*d_log=nullptr;
   uint16_t *d_ehb=nullptr,*d_hb=nullptr,*d_gb=nullptr,*d_h2b=nullptr,*d_hidb=nullptr,*d_xnb=nullptr;
-  std::vector<float> out;
+  std::vector<float> out, nextn_hidden;
   MTP_CK(cudaMalloc(&d_hl,5120*4),err,fail);
   MTP_CK(cudaMalloc(&d_e,5120*4),err,fail);
   MTP_CK(cudaMemcpy(d_hl,h_last,5120*4,cudaMemcpyHostToDevice),err,fail);
@@ -348,17 +351,38 @@ std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long p
   rms_f32_k<<<1,512,(size_t)512*4>>>(d_xn,d_x,(float*)d_shn_w,1,5120);
   cudaFree(d_x); d_x=nullptr;
   f32_to_bf16_k<<<(5120+255)/256,256>>>(d_xnb,d_xn,5120);
-  cudaFree(d_xn); d_xn=nullptr;
+  if(!nextn_hidden_out){ cudaFree(d_xn); d_xn=nullptr; }
   bf16_gemv_k<<<(248320+255)/256,256>>>(d_log,(uint16_t*)d_head_w,d_xnb,5120,248320);
   cudaFree(d_xnb); d_xnb=nullptr;
   MTP_CK(cudaDeviceSynchronize(),err,fail);
-  out.resize(248320);
+  try {
+    out.resize(VOC);
+    if(nextn_hidden_out) nextn_hidden.resize(HID);
+  } catch(const std::bad_alloc&) {
+    st.poisoned=true;
+    try { err="mtp host output allocation failed"; } catch(...) { err.clear(); }
+    goto fail;
+  }
   MTP_CK(cudaMemcpy(out.data(),d_log,(size_t)248320*4,cudaMemcpyDeviceToHost),err,fail);
   cudaFree(d_log); d_log=nullptr;
+  if(nextn_hidden_out){
+    MTP_CK(cudaMemcpy(nextn_hidden.data(),d_xn,(size_t)HID*4,cudaMemcpyDeviceToHost),err,fail);
+    cudaFree(d_xn); d_xn=nullptr;
+    double mn,mx,mean;
+    if(!finite_all(nextn_hidden,mn,mx,mean)){
+      err="mtp exported hidden/logits contain nonfinite values";
+      goto fail;
+    }
+  }
+  if(!std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); })){
+    err="mtp exported hidden/logits contain nonfinite values";
+    goto fail;
+  }
   if(!detail::commit_append(st,pos)){
     err="mtp bookkeeping failed after GPU write; state poisoned";
     goto fail;
   }
+  if(nextn_hidden_out) nextn_hidden_out->swap(nextn_hidden);
   return out;
 fail:
   // If any CUDA failure occurred (including after writing only one of Kc/Vc),
@@ -379,6 +403,15 @@ fail:
   if(d_down)cudaFree(d_down); if(d_xn)cudaFree(d_xn);
   if(d_xnb)cudaFree(d_xnb); if(d_log)cudaFree(d_log);
   return {};
+}
+
+std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long pos,
+                              std::string& err){
+  return draft_step_impl(h_last,tok,st,pos,err,nullptr);
+}
+std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long pos,
+                              std::string& err, std::vector<float>& nextn_hidden_out){
+  return draft_step_impl(h_last,tok,st,pos,err,&nextn_hidden_out);
 }
 
 int argmax_v(const std::vector<float>& lg){

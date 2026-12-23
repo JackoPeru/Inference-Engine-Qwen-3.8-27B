@@ -54,7 +54,7 @@ Profilazione: Nsight Systems/Compute quando disponibili; registra kernel latency
 
 ## 5. MILESTONE ED EVIDENZE DI COMPLETAMENTO
 
-**M0 — Audit & baseline:** documento hardware/topologia + baseline misurata + rischi bloccanti + tabella memoria per GPU.
+**M0 — Audit & baseline:** documento hardware/topologia + baseline misurata + rischi bloccanti + tabella memoria per GPU. 
 **M1 — Loader e CPU/reference validation:** parser GGUF, identificazione precisa dei tensori/MTP, checksum, test sintetici e design document; nessun kernel ancora spacciato per inferenza completa.
 **M2 — Single-GPU math + TP2 inferenza corretta:** kernel essenziali, layer Qwen corretti, modello distribuito in 2×16 GiB, output affidabile non speculativo, confronto logits con reference. Non dichiarare M2 conclusa se manca Gated DeltaNet.
 **M3 — Server multiutente:** continuous batching, chunked prefill, KV/state budget, API streaming, cancel, backpressure, metriche; benchmark concorrenza 1/2/4/8/16.

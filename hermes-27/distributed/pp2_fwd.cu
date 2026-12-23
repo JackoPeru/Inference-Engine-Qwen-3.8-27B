@@ -766,6 +766,8 @@ static bool run_full_layer(int li, float* d_x, int T, std::string& err,
 }
 
 // ---------- API ----------
+void free_all();
+
 bool upload(Stats& st, std::string& err){
   return upload(st,err,CKPT);
 }
@@ -776,12 +778,17 @@ bool upload(Stats& st, std::string& err, const std::string& model_path){
     if(g_be.file().path!=model_path){ err="PP2 already uploaded a different model"; return false; }
     st=g_last_stats; return true;
   }
+  struct UploadRollback {
+    bool committed=false;
+    ~UploadRollback() noexcept { if(!committed) free_all(); }
+  } rollback;
+  try{
   auto t0=std::chrono::high_resolution_clock::now();
   try{ g_be.open(model_path); }catch(std::exception& e){ err=std::string("GGUF OPEN FAIL: ")+e.what(); return false; }
   const auto& gf=g_be.file();
   size_t f0=0,tt0=0,f1=0,tt1=0;
-  cudaSetDevice(0); cudaMemGetInfo(&f0,&tt0);
-  cudaSetDevice(1); cudaMemGetInfo(&f1,&tt1);
+  CUDA_OK(cudaSetDevice(0)); CUDA_OK(cudaMemGetInfo(&f0,&tt0));
+  CUDA_OK(cudaSetDevice(1)); CUDA_OK(cudaMemGetInfo(&f1,&tt1));
   st.free0_before=f0; st.free1_before=f1;
   // conversione 1 matrice (misura, non residente doppia)
 #if defined(HERMES_HAVE_W4A4) && HERMES_HAVE_W4A4
@@ -813,25 +820,29 @@ bool upload(Stats& st, std::string& err, const std::string& model_path){
     auto vw=g_be.view(n);
     size_t bytes=vw.size;
     // vw.size = n_bytes? usa info
-    void* d=nullptr;
-    cudaSetDevice(dev);
-    cudaError_t e=cudaMalloc(&d,bytes);
-    if(e!=cudaSuccess){ err="OOM "+n+" dev="+std::to_string(dev)+" bytes="+std::to_string(bytes)+" : "+cudaGetErrorString(e); return false; }
-    e=cudaMemcpy(d,vw.data,bytes,cudaMemcpyHostToDevice);
-    if(e!=cudaSuccess){ err="H2D fail "+n+" : "+std::string(cudaGetErrorString(e)); return false; }
-    WEntry we; we.name=n; we.dev=dev; we.d=d; we.bytes=bytes; we.ne0=(int)t.ne[0]; we.ne1=(int)(t.n_dims>1?(int)t.ne[1]:1);
+    auto& weights=dev==0?g_w0:g_w1;
+    auto [it,inserted]=weights.try_emplace(n);
+    if(!inserted){ err="duplicate PP2 weight "+n; return false; }
+    WEntry& we=it->second;
+    we.name=n; we.dev=dev; we.bytes=bytes; we.ne0=(int)t.ne[0]; we.ne1=(int)(t.n_dims>1?(int)t.ne[1]:1);
     we.gtype=(int)t.type;
-    if(dev==0){ g_w0[n]=we; b0+=bytes; } else { g_w1[n]=we; b1+=bytes; }
+    CUDA_OK(cudaSetDevice(dev));
+    cudaError_t e=cudaMalloc(&we.d,bytes);
+    if(e!=cudaSuccess){ err="OOM "+n+" dev="+std::to_string(dev)+" bytes="+std::to_string(bytes)+" : "+cudaGetErrorString(e); return false; }
+    e=cudaMemcpy(we.d,vw.data,bytes,cudaMemcpyHostToDevice);
+    if(e!=cudaSuccess){ err="H2D fail "+n+" : "+std::string(cudaGetErrorString(e)); return false; }
+    if(dev==0) b0+=bytes; else b1+=bytes;
   }
   // pinned xfer
-  cudaSetDevice(0);
-  cudaHostAlloc((void**)&g_pinned, PIN_TMAX*HID*sizeof(float), cudaHostAllocDefault);
+  CUDA_OK(cudaSetDevice(0));
+  cudaError_t pin_error=cudaHostAlloc((void**)&g_pinned, PIN_TMAX*HID*sizeof(float), cudaHostAllocDefault);
+  if(pin_error!=cudaSuccess){ err="pinned host allocation fail: "+std::string(cudaGetErrorString(pin_error)); return false; }
   auto t1=std::chrono::high_resolution_clock::now();
   st.upload_sec=std::chrono::duration<double>(t1-t0).count();
   st.bytes_gpu0=b0; st.bytes_gpu1=b1;
   size_t fa0=0,ta0=0,fa1=0,ta1=0;
-  cudaSetDevice(0); cudaMemGetInfo(&fa0,&ta0);
-  cudaSetDevice(1); cudaMemGetInfo(&fa1,&ta1);
+  CUDA_OK(cudaSetDevice(0)); CUDA_OK(cudaMemGetInfo(&fa0,&ta0));
+  CUDA_OK(cudaSetDevice(1)); CUDA_OK(cudaMemGetInfo(&fa1,&ta1));
   st.free0_after=fa0; st.free1_after=fa1;
   printf("pp2 upload sec=%.2f bytes0=%zu (%.3f GiB) bytes1=%zu (%.3f GiB)\n",
     st.upload_sec,b0,b0/1024.0/1024/1024,b1,b1/1024.0/1024/1024);
@@ -855,8 +866,8 @@ bool upload(Stats& st, std::string& err, const std::string& model_path){
     auto it0=g_w0.find(n0); auto it1=g_w1.find(n1);
     if(it0==g_w0.end()||it1==g_w1.end()){ err="checksum missing"; return false; }
     std::vector<float> h0(it0->second.bytes/4), h1(it1->second.bytes/4);
-    cudaSetDevice(0); cudaMemcpy(h0.data(),it0->second.d,it0->second.bytes,cudaMemcpyDeviceToHost);
-    cudaSetDevice(1); cudaMemcpy(h1.data(),it1->second.d,it1->second.bytes,cudaMemcpyDeviceToHost);
+    CUDA_OK(cudaSetDevice(0)); CUDA_OK(cudaMemcpy(h0.data(),it0->second.d,it0->second.bytes,cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaSetDevice(1)); CUDA_OK(cudaMemcpy(h1.data(),it1->second.d,it1->second.bytes,cudaMemcpyDeviceToHost));
     double s0g=0,s1g=0; for(auto v:h0)s0g+=v; for(auto v:h1)s1g+=v;
     printf("pp2 checksum %s cpu=%.6f gpu=%.6f diff=%.3e | %s cpu=%.6f gpu=%.6f diff=%.3e\n",
       n0.c_str(),s0c,s0g,fabs(s0c-s0g),n1.c_str(),s1c,s1g,fabs(s1c-s1g));
@@ -864,7 +875,15 @@ bool upload(Stats& st, std::string& err, const std::string& model_path){
     if(fabs(s0c-s0g)>1e-3||fabs(s1c-s1g)>1e-3){ err="checksum mismatch"; return false; }
   }
   g_up=true; g_last_stats=st;
+  rollback.committed=true;
   return true;
+  }catch(const std::exception& e){
+    err=std::string("PP2 upload exception: ")+e.what();
+    return false;
+  }catch(...){
+    err="PP2 upload failed with unknown exception";
+    return false;
+  }
 }
 
 int eos_token_id(){
@@ -1029,8 +1048,8 @@ std::vector<float> prefill(const std::vector<int>& ids, Stats& st,
 }
 
 void free_all(){
-  for(auto &kv:g_w0) cudaSetDevice(0), cudaFree(kv.second.d);
-  for(auto &kv:g_w1) cudaSetDevice(1), cudaFree(kv.second.d);
+  for(auto &kv:g_w0) if(kv.second.d) cudaSetDevice(0), cudaFree(kv.second.d);
+  for(auto &kv:g_w1) if(kv.second.d) cudaSetDevice(1), cudaFree(kv.second.d);
   g_w0.clear(); g_w1.clear();
   if(g_pinned){ cudaFreeHost(g_pinned); g_pinned=nullptr; }
   g_up=false;
@@ -1546,7 +1565,13 @@ static bool run_gdn_decode_layer(int li, float* d_x, DecodeState& ds, std::strin
   f32_to_bf16_k<<<(int)(((size_t)FFN+255)/256),256,0,stream>>>(d_hidb,d_hid,(int)((size_t)FFN));
   gemv_batch(d_hidb,(uint8_t*)wFd->d,d_down,FFN,HID,T,stream);
   add_k<<<(int)((nH+255)/256),256,0,stream>>>(d_x,d_down,(int)nH);
-  if(stream==0 && !decode_skip_layer_sync()) cudaDeviceSynchronize();
+  if(stream==0 && !decode_skip_layer_sync()){
+    cudaError_t layer_sync_error=cudaDeviceSynchronize();
+    if(layer_sync_error!=cudaSuccess){
+      err="GDN decode sync "+P+": "+cudaGetErrorString(layer_sync_error);
+      return false;
+    }
+  }
   if(stream!=0 && g_async_gemv_error!=cudaSuccess){
     err="GDN decode GEMV "+P+": "+cudaGetErrorString(g_async_gemv_error);
     return false;
@@ -1666,7 +1691,13 @@ static bool run_full_decode_layer(int li, float* d_x, DecodeState& ds, long pos,
   f32_to_bf16_k<<<(int)(((size_t)FFN+255)/256),256,0,stream>>>(d_hidb,d_hid,(int)((size_t)FFN));
   gemv_batch(d_hidb,(uint8_t*)wFd->d,d_down,FFN,HID,T,stream);
   add_k<<<(int)((nH+255)/256),256,0,stream>>>(d_x,d_down,(int)nH);
-  if(stream==0 && !decode_skip_layer_sync()) cudaDeviceSynchronize();
+  if(stream==0 && !decode_skip_layer_sync()){
+    cudaError_t layer_sync_error=cudaDeviceSynchronize();
+    if(layer_sync_error!=cudaSuccess){
+      err="full decode sync "+P+": "+cudaGetErrorString(layer_sync_error);
+      return false;
+    }
+  }
   if(stream!=0 && g_async_gemv_error!=cudaSuccess){
     err="full decode GEMV "+P+": "+cudaGetErrorString(g_async_gemv_error);
     return false;
@@ -1711,6 +1742,7 @@ bool decode_init(DecodeState& ds, std::string& err, int capacity){
   ds.ever_advanced=false;
   ds.sliding_kv_enabled=sliding_requested;
   ds.sliding_kv_poisoned=false;
+  ds.synchronous_decode_poisoned=false;
 
   const size_t kv_bytes=(size_t)capacity*1024*sizeof(float);
   size_t required[2]={0,0};
@@ -1823,13 +1855,14 @@ void decode_free(DecodeState& ds){
   ds.ever_advanced=false;
   ds.sliding_kv_enabled=false;
   ds.sliding_kv_poisoned=false;
+  ds.synchronous_decode_poisoned=false;
   ds.capacity=DecodeState::MAXL;
   ds.inited=false;
 }
 
-std::vector<float> prefill_into_decode_state(
+static std::vector<float> prefill_into_decode_state_impl(
     const std::vector<int>& ids, DecodeState& ds, Stats& st,
-    std::string& err, std::vector<float>* h_last_out){
+    std::string& err, std::vector<float>* h_last_out, bool last_only){
   // This is an explicit experimental API, never selected by prefill() or
   // decode_step(). Recurrent/cached state is valid only for an EMPTY prompt.
   if(!ds.inited){err="seeded prefill needs initialized DecodeState";return {};}
@@ -1892,6 +1925,12 @@ std::vector<float> prefill_into_decode_state(
 
   const char* option=std::getenv("HERMES_PP2_PREFILL_BF16");
   const bool bf16=(option && std::strcmp(option,"1")==0);
+  if(last_only && bf16){
+    // BF16 seeded quality verification requires the complete T*VOC logits
+    // for both raw-GGUF reference and candidate, not only the final row.
+    err="seeded last-logits prefill rejects BF16 full-logit quality mode";
+    return fail();
+  }
   std::vector<float> baseline;
   if(bf16){
     // Fail closed with FULL output logits; a single-projection GEMM error
@@ -1914,8 +1953,10 @@ std::vector<float> prefill_into_decode_state(
       }
       ~ScopedDispatch(){g_prefill_bf16_scope=nullptr;}
     } dispatch(bf16?&scope:nullptr);
-    std::vector<float> logits=prefill_impl(ids,st,err,h_last_out,&ds,true);
-    if(logits.size()!=T*(size_t)VOC){
+    std::vector<float> logits=prefill_impl(ids,st,err,h_last_out,&ds,true,
+                                          0,last_only);
+    const size_t output_rows=last_only?1:T;
+    if(logits.size()!=output_rows*(size_t)VOC){
       if(err.empty()) err="seeded prefill incomplete logits";
       return fail();
     }
@@ -1926,7 +1967,7 @@ std::vector<float> prefill_into_decode_state(
     // production speedup, until the prime approves a persistent gate.
     double max_abs=0, squared_error=0, squared_reference=0;
     size_t max_index=0, argmax_mismatches=0;
-    for(size_t t=0;t<T;++t){
+    for(size_t t=0;t<output_rows;++t){
       int winner_ref=-1,winner_bf16=-1;
       float max_ref=-std::numeric_limits<float>::infinity();
       float max_bf16=-std::numeric_limits<float>::infinity();
@@ -1973,6 +2014,18 @@ std::vector<float> prefill_into_decode_state(
     err="seeded prefill exception: "+std::string(e.what());
     return fail();
   }
+}
+
+std::vector<float> prefill_into_decode_state(
+    const std::vector<int>& ids, DecodeState& ds, Stats& st,
+    std::string& err, std::vector<float>* h_last_out){
+  return prefill_into_decode_state_impl(ids,ds,st,err,h_last_out,false);
+}
+
+std::vector<float> prefill_into_decode_state_last_logits(
+    const std::vector<int>& ids, DecodeState& ds, Stats& st,
+    std::string& err, std::vector<float>* h_last_out){
+  return prefill_into_decode_state_impl(ids,ds,st,err,h_last_out,true);
 }
 
 std::vector<float> prefill_chunks_into_decode_state(
@@ -2265,6 +2318,11 @@ std::vector<float> decode_step(int tok, DecodeState& ds, long pos, std::string& 
     err="decode ws not inited"; return {};
   }
   if(ds.async_ctx) return decode_step_async(tok,ds,pos,err);
+  if(ds.synchronous_decode_poisoned){
+    err="synchronous decode state poisoned; decode_free and reinitialize";
+    return {};
+  }
+  if(tok<0||tok>=VOC){ err="decode token OOB"; return {}; }
   if(ds.sliding_kv_enabled){
     if(!sliding_kv_step_preflight(tok,ds,pos,err)){
       ds.sliding_kv_poisoned=true;
@@ -2272,16 +2330,29 @@ std::vector<float> decode_step(int tok, DecodeState& ds, long pos, std::string& 
     }
     ds.sliding_kv_poisoned=true; // invalidate on ANY subsequent CUDA error
   }
+  ds.synchronous_decode_poisoned=true; // GDN/CS/KV mutations cannot be rolled back
   ds.ever_advanced=true;
-  cudaSetDevice(0);
+  cudaError_t device_err=cudaSetDevice(0);
+  if(device_err!=cudaSuccess){
+    err="decode select GPU0: "+std::string(cudaGetErrorString(device_err));
+    return {};
+  }
   int* d_ids = ds.idsbuf;
   float* d_x0 = ds.x0buf;
-  cudaMemcpy(d_ids,&tok,4,cudaMemcpyHostToDevice);
+  cudaError_t token_copy_err=cudaMemcpy(d_ids,&tok,4,cudaMemcpyHostToDevice);
+  if(token_copy_err!=cudaSuccess){
+    err="decode token H2D: "+std::string(cudaGetErrorString(token_copy_err));
+    return {};
+  }
   {
     auto it=g_w0.find("token_embd.weight");
     if(it==g_w0.end()){ err="no emb"; return {}; }
     embed_gather_k<<<(int)((nH+255)/256),256>>>(d_x0,(uint16_t*)it->second.d,d_ids,T);
-    cudaDeviceSynchronize();
+    cudaError_t embed_sync_err=cudaDeviceSynchronize();
+    if(embed_sync_err!=cudaSuccess){
+      err="embedding decode sync: "+std::string(cudaGetErrorString(embed_sync_err));
+      return {};
+    }
   }
   for(int li=0;li<=SPLIT_LAST0;++li){
     bool is_full=(li%4==3);
@@ -2291,11 +2362,24 @@ std::vector<float> decode_step(int tok, DecodeState& ds, long pos, std::string& 
   // P5: xfer atomico sotto lock per batch parallelo (stesso pinned condiviso).
   // Compute GPU0 sopra resta fuori dal lock -> overlap reale con GPU1 di altro thread.
   float* d_x1 = ds.x1buf;
+  cudaError_t boundary_err=cudaSuccess;
+  const char* boundary_op="";
   {
     std::lock_guard<std::mutex> lk(g_xfer_mu);
-    cudaMemcpy(g_pinned,d_x0,nH*4,cudaMemcpyDeviceToHost);
-    cudaSetDevice(1);
-    cudaMemcpy(d_x1,g_pinned,nH*4,cudaMemcpyHostToDevice);
+    boundary_err=cudaMemcpy(g_pinned,d_x0,nH*4,cudaMemcpyDeviceToHost);
+    boundary_op="GPU0 hidden D2H";
+    if(boundary_err==cudaSuccess){
+      boundary_err=cudaSetDevice(1);
+      boundary_op="select GPU1 at hidden boundary";
+    }
+    if(boundary_err==cudaSuccess){
+      boundary_err=cudaMemcpy(d_x1,g_pinned,nH*4,cudaMemcpyHostToDevice);
+      boundary_op="GPU1 hidden H2D";
+    }
+  }
+  if(boundary_err!=cudaSuccess){
+    err="decode "+std::string(boundary_op)+": "+cudaGetErrorString(boundary_err);
+    return {};
   }
   for(int li=SPLIT_LAST0+1;li<NL;++li){
     bool is_full=(li%4==3);
@@ -2330,15 +2414,14 @@ std::vector<float> decode_step(int tok, DecodeState& ds, long pos, std::string& 
       err="output head decode logits copy: "+std::string(cudaGetErrorString(head_copy_err));
       return {};
     }
-    if(ds.sliding_kv_enabled){
-      for(float v:logits){
-        if(!std::isfinite(v)){
-          err="sliding KV decode produced non-finite logits";
-          return {}; // poisoned until caller frees
-        }
+    for(float v:logits){
+      if(!std::isfinite(v)){
+        err="decode produced non-finite logits";
+        return {};
       }
-      ds.sliding_kv_poisoned=false;
     }
+    ds.synchronous_decode_poisoned=false;
+    if(ds.sliding_kv_enabled)ds.sliding_kv_poisoned=false;
     // P6: nessun free (persistenti).
     return logits;
   }

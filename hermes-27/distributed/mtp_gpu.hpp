@@ -100,18 +100,23 @@ bool rewind(MtpState& st, int keep_len, std::string& err);
 // Libera Kc/Vc (pesi pp2 restano residenti).
 void free_state(MtpState& st);
 
-// Singolo passo draft: h_last host [HID] fp32 (hidden target pre-output_norm,
-// da pp2::prefill con h_last_out) + tok (draft token precedente) a pos assoluta
-// -> logits [VOC] fp32 host. Aggiorna Kc/Vc solo a step riuscito.
+// One draft step from host FP32 h_last[HID] and the current input token at an
+// absolute position. For committed PP2 input use the preceding target hidden
+// after output_norm (DecodeState::xnbuf). Returns FP32 logits[VOC] on host.
+// The input is consumed as supplied; successful steps advance the draft KV.
 // Le posizioni devono essere consecutive da first_pos (senza buchi); i blocchi
 // con prompt > 128 usano init(..., capacity) e attenzione dinamica.
-// Il chiamante deve fornire hidden TARGET dell'elemento precedente, mai hidden
-// MTP e mai un unico h_last congelato per K draft autoregressivi.
-// Ritorna vuoto su errore, leaves len/first_pos logically unchanged and, for
-// any CUDA failure, latches poisoned=true. Caller must discard that state.
+// Ritorna vuoto su errore, leaves len/first_pos logically unchanged and latches
+// poisoned=true after any post-write failure, including CUDA or non-finite output.
+// Caller must discard that state.
 // Does NOT manage or roll back any target GDN S, conv history, KV or EOS.
 std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long pos,
                               std::string& err);
+// Export post shared_head_norm hidden for chaining the next draft token. The
+// caller may pass this output as next h_last; this adds no target K>1 verify or
+// rollback path. Output is replaced only on success; h_last may alias its data().
+std::vector<float> draft_step(const float* h_last, int tok, MtpState& st, long pos,
+                              std::string& err, std::vector<float>& nextn_hidden_out);
 
 // Utility greedy (stesso criterio test_mtp_accept, su logits fp32 host).
 int argmax_v(const std::vector<float>& logits);

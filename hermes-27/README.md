@@ -3,9 +3,11 @@
 Experimental C++20/CUDA inference runtime for the Qwen3.8-27B Uncensored
 NVFP4-MTP GGUF checkpoint, targeting **2× RTX 5060 Ti 16 GiB (SM120)**.
 
-**Current state (2026-11-13):** PP2 64-layer GPU prefill, incremental decode,
-greedy CLI, and native HTTP chat serving exist and pass short real-model smoke
-tests. This is **not yet a production-ready multiuser replacement** for TabbyAPI.
+**Current state (2026-11-15):** PP2 64-layer GPU prefill, incremental decode,
+greedy CLI, and native HTTP chat serving previously passed short real-model
+smoke tests. The current candidate adds target-only sampling in CLI and HTTP,
+function tool calls in HTTP, and GGUF memory mapping on Linux and Windows.
+Host tests and CUDA compilation have passed. The production release gate remains NO-GO.
 True fused GPU continuous batching, fast prefill, long-context performance,
 full MTP verification/sampling and TP2 remain open. Never substitute the
 historical E1/E2 golden files for independent GGUF reference checks.
@@ -34,6 +36,8 @@ export HERMES_NVFP4_GEMV=warp4  # optional optimized GEMV; omit to use scalar de
 
 JSONL records go to stdout; diagnostics and the per-request `TIMING` record
 go to stderr. Set `HERMES_NVFP4_GEMV=scalar` to force the original GEMV.
+Greedy remains the default. Set `--temperature 1 --top-k 40 --top-p 0.95`
+for sampling and add `--seed 42` to repeat a request with the same logits.
 
 ## HTTP serving (isolated tests only)
 
@@ -51,6 +55,8 @@ OpenAI-style `/v1/chat/completions` endpoint with SSE and cancellation. Run
 **isolated** test instance. Do not bind over TabbyAPI or disrupt GPU Manager.
 The current default context limit is 128 tokens, configurable up to 8192;
 prompt processing is still token-by-token and long contexts are slow.
+Function tools use the Qwen chat template in the checkpoint. Choose a context
+that fits the messages and tool schemas. See [serving contract](serving/PRODUCTION_READINESS.md).
 
 ## Correctness and benchmarks
 
@@ -59,6 +65,9 @@ prompt processing is still token-by-token and long contexts are slow.
 - `tests/compare_llama.py`: independent greedy comparison with llama.cpp on
   the exact same checkpoint/token IDs. Requires a separately running
   llama-server using the model.
+- `reports/LLAMA_CPU_TWO_TOKEN_BISECT_20261115.md`: layer-0 comparison against
+  the authenticated two-token llama.cpp CPU capture, including the effect of
+  activation precision on the output projection.
 - `scripts/check_generate.py`: PP2 greedy/EOS/state-isolation smoke.
 - `benchmarks/WARP4_AB_2026-11-13.md`: measured real-model scalar vs Warp4
   performance with commands and limitations.

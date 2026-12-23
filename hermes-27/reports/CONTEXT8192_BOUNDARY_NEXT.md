@@ -1,7 +1,7 @@
 # HERMES-27: context-8192 continuation, source contract and bounded-KV proposal
 
-**Date:** 2026-11-14
-**Owner:** worker-4, CPU/OFFLINE contract follow-up
+**Date:** 2026-11-14  
+**Owner:** worker-4, CPU/OFFLINE contract follow-up  
 **Status:** current end-of-context behavior **confirmed**; proposed ring-window
 transition **CPU-model tested, NOT implemented**. No CUDA, checkpoint inference,
 HTTP service, kernel or production source was modified.

@@ -8,7 +8,9 @@ This is an internal HERMES parity gate, NOT an independent llama oracle.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,6 +27,7 @@ PROMPTS = (
      21817, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271),
     (6205, 161421, 303, 220),
 )
+STATE_LENGTHS = (2, 11, 64)
 MATCH = re.compile(
     r"VERIFY prompt=(\d+) full_prefill max_abs=([0-9eE+.\-]+) "
     r"mean_abs=([0-9eE+.\-]+) argmax=(\d+)/(\d+) (PASS|FAIL)"
@@ -72,10 +75,53 @@ def perform(a):
             "note": "HERMES batched-prefill vs incremental decode only, not llama.cpp"}
 
 
+def perform_state_test(a):
+    if a.state_test is None or not a.state_test.is_file():
+        raise GateBlocked(f"seeded-prefill state test binary unavailable: {a.state_test}")
+    if not a.gguf.is_file():
+        raise GateBlocked(f"real model unavailable for seeded-prefill state test: {a.gguf}")
+    try:
+        digest = hashlib.sha256()
+        with a.state_test.open("rb") as stream:
+            for part in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(part)
+        executable = {"path": str(a.state_test.resolve()), "sha256": digest.hexdigest()}
+    except OSError as exc:
+        raise GateBlocked(f"seeded-prefill state test binary unavailable: {exc}") from exc
+
+    env = None
+    if os.environ.get("HERMES_PP2_PREFILL_BF16") == "1":
+        env = os.environ.copy()
+        env.pop("HERMES_PP2_PREFILL_BF16", None)
+
+    results = []
+    for length in STATE_LENGTHS:
+        args = [str(a.state_test), str(length), str(a.gguf)]
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  timeout=a.timeout, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GateBlocked(f"seeded-prefill state test T={length} unavailable: {exc}") from exc
+        require(proc.returncode == 0,
+                f"seeded-prefill state test T={length} failed: exit={proc.returncode}, "
+                f"stderr={proc.stderr[-3000:]}")
+        marker = f"PREFILL_INTEGRATION T={length} BF16=0 PASS"
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        markers = [line.strip() for line in proc.stdout.splitlines()
+                   if line.lstrip().startswith("PREFILL_INTEGRATION")]
+        require(len(markers) == 1 and markers[0] == marker and lines and lines[-1] == marker,
+                f"seeded-prefill state test T={length} missing, duplicate, or invalid final marker")
+        results.append({"length": length, "marker": marker})
+    return {"covered_lengths": list(STATE_LENGTHS), "executable": executable,
+            "results": results}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gguf", required=True, type=Path)
     p.add_argument("--engine", required=True, type=Path)
+    p.add_argument("--state-test", type=Path,
+                   help="test_prefill_integration_real executable")
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--gpu-exclusive", action="store_true")
     p.add_argument("--out", type=Path, required=True)
@@ -86,8 +132,12 @@ def main():
         "model_path": str(a.gguf), "gpu_exclusive_approved": a.gpu_exclusive})
     if a.gpu_exclusive:
         report.record("prefill-vs-decode-four-prompts", lambda: perform(a))
+        report.record("seeded-prefill-state-and-continuation",
+                      lambda: perform_state_test(a))
     else:
         report.skip("prefill-vs-decode-four-prompts",
+                    "GPU exclusive permission not granted; no real inference")
+        report.skip("seeded-prefill-state-and-continuation",
                     "GPU exclusive permission not granted; no real inference")
     code, status = report.save(a.out)
     print(f"RELEASE PREFILL {status}: {a.out}")

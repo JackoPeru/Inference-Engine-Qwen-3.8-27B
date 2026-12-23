@@ -58,7 +58,7 @@ def offline_manifest_comparison(a):
     binaries and every raw FP32 file must remain unchanged since capture.
     """
     sys.path.insert(0, str(ROOT / "scripts"))
-    from verify_release_logits import check_manifest
+    from verify_release_logits import check_manifest, require_independent_pair
     if not a.gguf.is_file():
         raise GateBlocked("same-checkpoint GGUF missing")
     if not a.llama_manifest.is_file() or not a.hermes_manifest.is_file():
@@ -72,6 +72,7 @@ def offline_manifest_comparison(a):
     check_manifest(hermes, a.max_age_seconds)
     require(llama.get("backend") == "llama.cpp" and hermes.get("backend") == "hermes-27",
             "need separate independent llama C-API and HERMES exporters")
+    require_independent_pair(hermes, llama)
     require(llama.get("run_id") == hermes.get("run_id") and bool(llama.get("run_id")),
             "independent captures belong to different release sessions")
     digest = sha256(a.gguf)

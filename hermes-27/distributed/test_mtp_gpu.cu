@@ -11,6 +11,7 @@
 // Default `verified` uses 11-token prompt and 5 generated greedy positions.
 #include "mtp_gpu.hpp"
 #include "pp2_fwd.hpp"
+#include "mtp_hidden_verify.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -59,15 +60,6 @@ bool exact_or_close(const std::vector<float>& a,const std::vector<float>& b,
   std::fflush(stdout);
   return max_err<=tolerance && ta==tb;
 }
-bool capture_hidden(const pp2::DecodeState& st,std::vector<float>& hidden,std::string& err){
-  if(!st.inited||!st.x1buf){err="PP2 x1buf absent";return false;}
-  hidden.resize(HID);
-  cudaError_t ce=cudaSetDevice(1);
-  if(ce==cudaSuccess)ce=cudaMemcpy(hidden.data(),st.x1buf,HID*4,cudaMemcpyDeviceToHost);
-  if(ce!=cudaSuccess){err="capture target hidden: "+std::string(cudaGetErrorString(ce));return false;}
-  for(float v:hidden)if(!std::isfinite(v)){err="nonfinite target hidden";return false;}
-  return true;
-}
 struct States{
   pp2::DecodeState target{};
   pp2::DecodeState reference{};
@@ -109,27 +101,25 @@ bool run_one(const std::vector<int>& P,int steps,const char* name,pp2::Stats& st
       seed_accepted+=(td==tt);
       std::printf("SEED pos=%zu draft=%d target=%d accepted=%d\n",t,td,tt,(int)(td==tt));
     }
-    if(!capture_hidden(st.target,prev_hidden,err)){
+    if(!mtp_verify::capture_hidden(st.target,prev_hidden,err)){
       std::printf("FAIL seed hidden t=%zu: %s\n",t,err.c_str());return false;
     }
   }
-  // Existing public x1buf must be the pre-output-norm hidden advertised for MTP.
-  // Cross-validate with the official pp2::prefill(..., &h_last) accessor.
+  // Cross-check normalized xnbuf against output_norm applied to official raw prefill hidden.
   std::vector<float> pre_hidden;
   std::vector<float> pre_logits=pp2::prefill(P,stats,err,&pre_hidden);
   if(pre_hidden.size()!=HID || pre_logits.size()!=P.size()*(size_t)VOC){
     std::printf("FAIL prefill hidden reference: %s\n",err.c_str());return false;
   }
   double hidden_err=0;
-  for(int i=0;i<HID;++i){
-    if(!std::isfinite(pre_hidden[(size_t)i]))return false;
-    hidden_err=std::max(hidden_err,std::abs((double)pre_hidden[(size_t)i]-prev_hidden[(size_t)i]));
+  if(!mtp_verify::verify_prefill_hidden(pre_hidden,prev_hidden,hidden_err,err)){
+    std::printf("FAIL prefill output_norm hidden: %s\n",err.c_str());return false;
   }
   const std::vector<float> last_prefill(pre_logits.end()-VOC,pre_logits.end());
   if(!exact_or_close(last_prefill,logits,"prefill-vs-decode",2e-3) || hidden_err>5e-3){
-    std::printf("FAIL prefill hidden max_abs=%g\n",hidden_err);return false;
+    std::printf("FAIL prefill xnbuf max_abs=%g\n",hidden_err);return false;
   }
-  std::printf("HIDDEN map max_abs=%g PASS\n",hidden_err);
+  std::printf("OUTPUT_NORM xnbuf max_abs=%g PASS\n",hidden_err);
 
   std::vector<int> outputsA,outputsB;
   int accepted=0,proposed=0;
@@ -153,9 +143,28 @@ bool run_one(const std::vector<int>& P,int steps,const char* name,pp2::Stats& st
       // and rerun it from the verified target prefix; PP2 is NOT rewound.
       if(!mtp_gpu::rewind(st.draft,checkpoint,err))return false;
       if(st.draft.len!=checkpoint){std::printf("FAIL rewind logical length\n");return false;}
+      std::vector<float> nextn_hidden=prev_hidden;
       std::vector<float> again=mtp_gpu::draft_step(
-          prev_hidden.data(),tokA,st.draft,pos,err);
+          nextn_hidden.data(),tokA,st.draft,pos,err,nextn_hidden);
       if(again.empty()||!exact_or_close(proposed_log,again,"MTP rewind-replay",1e-4))return false;
+      if(nextn_hidden.size()!=HID || nextn_hidden==prev_hidden ||
+         !std::all_of(nextn_hidden.begin(),nextn_hidden.end(),[](float x){return std::isfinite(x);})){
+        std::printf("FAIL MTP hidden export did not replace the aliased input\n");return false;
+      }
+      const std::vector<float> exported=nextn_hidden;
+      const auto duplicate=mtp_gpu::draft_step(
+          nextn_hidden.data(),tokA,st.draft,pos,err,nextn_hidden);
+      if(!duplicate.empty() || st.draft.len!=checkpoint+1 || nextn_hidden!=exported){
+        std::printf("FAIL MTP duplicate step altered committed draft state or hidden\n");return false;
+      }
+      int next_draft=-1;
+      if(!argmax(again,next_draft,"MTP feedback seed"))return false;
+      const auto tentative=mtp_gpu::draft_step(
+          nextn_hidden.data(),next_draft,st.draft,pos+1,err,nextn_hidden);
+      if(tentative.empty() || nextn_hidden.size()!=HID || nextn_hidden==exported ||
+         st.draft.len!=checkpoint+2 || !mtp_gpu::rewind(st.draft,checkpoint+1,err)){
+        std::printf("FAIL MTP tentative feedback and rewind: %s\n",err.c_str());return false;
+      }
     }
     logits=pp2::decode_step(tokA,st.target,pos,err);
     teacher_log=pp2::decode_step(tokB,st.reference,pos,err);
@@ -170,7 +179,7 @@ bool run_one(const std::vector<int>& P,int steps,const char* name,pp2::Stats& st
                 step,pos,draft_tok,teacher_tok,draft_tok==teacher_tok?"ACCEPT":"REJECT");
     // This serial K=1 probe never places rejected speculative candidates in
     // the target. It does NOT prove PP2 can roll back tentative target steps.
-    if(!capture_hidden(st.target,prev_hidden,err))return false;
+    if(!mtp_verify::capture_hidden(st.target,prev_hidden,err))return false;
   }
   if(outputsA!=outputsB){std::printf("FAIL target stream differs\n");return false;}
   std::printf("VERIFIED PASS %s: generated %zu target-only-identical tokens, "

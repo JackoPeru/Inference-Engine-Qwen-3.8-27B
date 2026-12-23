@@ -23,6 +23,9 @@ std::vector<float> prefill(const std::vector<int>& ids, Stats&,
   return std::vector<float>(ids.size()*kVocab, 0.f);
 }
 bool decode_init(DecodeState&, std::string& err, int) {
+  const char* shape = std::getenv("HERMES_TEST_DECODE_SHAPE");
+  if(shape && (std::string(shape) == "short" || std::string(shape) == "exact"))
+    return true;
   err="CPU mock decoded state intentionally unavailable";
   return false;
 }
@@ -32,7 +35,12 @@ std::vector<float> prefill_into_decode_state(
   std::fputs("UNEXPECTED_STATEFUL_SEED\n", stderr);
   return {};
 }
-std::vector<float> decode_step(int, DecodeState&, long, std::string&) {
+std::vector<float> decode_step(int, DecodeState&, long pos, std::string&) {
+  const char* shape = std::getenv("HERMES_TEST_DECODE_SHAPE");
+  if(shape && std::string(shape) == "short")
+    return std::vector<float>(pos == 1 ? kVocab-1 : kVocab, 0.f);
+  if(shape && std::string(shape) == "exact")
+    return std::vector<float>(kVocab, 0.f);
   std::fputs("UNEXPECTED_DECODE_STEP\n", stderr);
   return {};
 }

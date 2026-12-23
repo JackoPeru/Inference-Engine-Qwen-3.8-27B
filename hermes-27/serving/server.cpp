@@ -1,5 +1,7 @@
 #include "pp2_fwd.hpp"
 #include "pp2_batch.hpp"
+#include "sampling.hpp"
+#include "tool_calls.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -26,6 +28,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -46,6 +49,10 @@
 namespace {
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+using Deadline = Clock::time_point;
+// Signal-handler shutdown flag must be lock-free on our supported Linux ABI.
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> g_shutdown{false};
 constexpr int kVocab = 248320; // Fixed vocabulary of the Qwen3.8-27B target model.
 constexpr std::size_t kMaxBody = 1024 * 1024;
 constexpr std::size_t kMaxBufferedStreamBytes = 1024 * 1024;
@@ -73,6 +80,8 @@ struct Config {
   int queued = 32;
   int context = pp2::DecodeState::MAXL;
   int queue_timeout_sec = 60;
+  int requests_per_minute = 0;
+  int max_inflight_per_user = 0;
   int gpu0_start_limit_mib = 2000;
   int gpu1_start_limit_mib = 2500;
   bool continuous_scheduler = false; // Experimental opt-in; legacy is default.
@@ -88,6 +97,7 @@ void usage(FILE* out) {
   std::fprintf(out,
     "Usage: hermes_server --model FILE.gguf [--host 127.0.0.1] [--port 0] "
     "[--active 1..16] [--queue 1..32] [--context 1..8192] [--api-key KEY | --api-key-file FILE]\n"
+    "Admission: --requests-per-minute N --max-inflight-per-user N (0 disables each limit)\n"
     "Optional: --tokenizer FILE --gguf-dump FILE --python FILE --model-id ID\n"
     "Experimental: --continuous-scheduler (single-owner PP2 scheduler, opt-in)\n"
     "Experimental: --batched-prefill (seed fresh PP2 state for prompts of 1..64 tokens)\n"
@@ -96,7 +106,10 @@ void usage(FILE* out) {
     "Experimental: --ready-completion (requires --parallel-steps; commit ready states independently, default OFF)\n"
     "Experimental: --ready-callback-delivery (requires ready, parallel, continuous, async, --active >=2; strict opt-in)\n"
     "Experimental: --sliding-kv (requires --chunked-prefill, --context 8192, --active 1, HERMES_PP2_SLIDING_KV=1; NOT full-history parity)\n"
-    "Greedy text-only PP2; context defaults to 128. Unsupported sampling/tools are rejected.\n");
+    "Target-only PP2 text generation; greedy default, MTP off.\n"
+    "Sampling: temperature 0..2, top-k 0..248320, top-p (0,1], optional seed.\n"
+    "Context defaults to 128. Function tools are returned to clients, never executed.\n"
+    "Response-format constraints and non-zero penalties are unsupported.\n");
 }
 
 bool parse_int(const char* text, int& out) {
@@ -139,6 +152,8 @@ bool parse_args(int argc, char** argv, Config& cfg, bool& show_help) {
     else if (arg == "--queue") { if (!parse_int(value, cfg.queued) || cfg.queued < 1 || cfg.queued > 32) return false; }
     else if (arg == "--context") { if (!parse_int(value, cfg.context) || cfg.context < 1 || cfg.context > pp2::DecodeState::MAX_CONTEXT) return false; }
     else if (arg == "--queue-timeout") { if (!parse_int(value, cfg.queue_timeout_sec) || cfg.queue_timeout_sec < 1 || cfg.queue_timeout_sec > 600) return false; }
+    else if (arg == "--requests-per-minute") { if (!parse_int(value, cfg.requests_per_minute) || cfg.requests_per_minute < 0) return false; }
+    else if (arg == "--max-inflight-per-user") { if (!parse_int(value, cfg.max_inflight_per_user) || cfg.max_inflight_per_user < 0) return false; }
     else if (arg == "--gpu0-used-limit-mib") { if (!parse_int(value, cfg.gpu0_start_limit_mib) || cfg.gpu0_start_limit_mib < 0) return false; }
     else if (arg == "--gpu1-used-limit-mib") { if (!parse_int(value, cfg.gpu1_start_limit_mib) || cfg.gpu1_start_limit_mib < 0) return false; }
     else { std::fprintf(stderr, "unknown option: %s\n", arg.c_str()); return false; }
@@ -151,15 +166,27 @@ class TokenizerTransportFailure : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// A signal-driven interruption is distinct from a real tokenizer protocol,
+// timeout or child failure. Only a previously admitted SSE job being cancelled
+// by server shutdown may translate this into its normal cancelled terminal.
+class TokenizerShutdownFailure : public TokenizerTransportFailure {
+ public:
+  using TokenizerTransportFailure::TokenizerTransportFailure;
+};
+
 class TokenizerBridge {
  public:
   TokenizerBridge(const Config& cfg, const std::string& helper)
-      : cfg_(cfg), helper_(helper) { launch_child(); }
+      : cfg_(cfg), helper_(helper) {
+    launch_child(Clock::now() + std::chrono::milliseconds(transaction_deadline_ms()));
+  }
 
-  ~TokenizerBridge() { stop_child(); }
+  ~TokenizerBridge() { (void)stop_child(Clock::now() + std::chrono::milliseconds(250)); }
 
-  std::vector<int> encode(const json& messages, bool thinking) {
-    json response = call({{"op", "encode"}, {"messages", messages}, {"thinking", thinking}});
+  std::vector<int> encode(const json& messages, bool thinking, const json& tools) {
+    json request = {{"op", "encode"}, {"messages", messages}, {"thinking", thinking}};
+    if (!tools.empty()) request["tools"] = tools;
+    json response = call(request);
     std::vector<int> ids;
     for (const auto& id : response.at("ids")) ids.push_back(id.get<int>());
     return ids;
@@ -196,32 +223,47 @@ class TokenizerBridge {
   }
 
  private:
-  void stop_child() {
+  // Never waitpid(..., 0): an uninterruptible child must not defeat the
+  // request's monotonic budget or wedge server shutdown. If it cannot be
+  // reaped in time, retain pid_ and refuse to spawn a replacement; a later
+  // call/destructor can retry the bounded reap without losing ownership.
+  bool stop_child(Deadline deadline) {
     if (input_ >= 0) { close(input_); input_ = -1; }
     if (output_ >= 0) { close(output_); output_ = -1; }
     pending_.clear();
     incremental_.store(false, std::memory_order_relaxed);
-    if (pid_ <= 0) return;
+    if (pid_ <= 0) return true;
     const pid_t child = pid_;
-    pid_ = -1;
     int status = 0;
-    auto wait_for_exit = [&] {
-      for (int i = 0; i < 20; ++i) {
+    auto reap_until = [&](Deadline until) {
+      for (;;) {
         const pid_t done = waitpid(child, &status, WNOHANG);
-        if (done == child || (done < 0 && errno == ECHILD)) return true;
+        if (done == child || (done < 0 && errno == ECHILD)) {
+          pid_ = -1;
+          return true;
+        }
         if (done < 0 && errno != EINTR) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto now = Clock::now();
+        if (now >= until) return false;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+        std::this_thread::sleep_for(std::min(std::chrono::milliseconds(10), remaining));
       }
-      return false;
     };
-    if (wait_for_exit()) return;
-    kill(child, SIGTERM);
-    if (wait_for_exit()) return;
-    kill(child, SIGKILL);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (reap_until(Clock::now())) return true;
+    (void)kill(child, SIGTERM);
+    if (reap_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(75))))
+      return true;
+    (void)kill(child, SIGKILL);
+    return reap_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(175)));
   }
 
-  void launch_child() {
+  void launch_child(Deadline deadline) {
+    if (g_shutdown.load(std::memory_order_relaxed) || Clock::now() >= deadline)
+      throw TokenizerTransportFailure("tokenizer startup interrupted or timed out");
+    if (pid_ > 0 && !stop_child(deadline))
+      throw TokenizerTransportFailure("previous tokenizer child not reaped");
+    if (Clock::now() >= deadline)
+      throw TokenizerTransportFailure("tokenizer startup deadline exceeded");
     int to_child[2] = {-1, -1}, from_child[2] = {-1, -1};
     if (pipe(to_child) != 0) throw std::runtime_error("tokenizer input pipe failed");
     if (pipe(from_child) != 0) {
@@ -257,23 +299,25 @@ class TokenizerBridge {
       const int flags = fcntl(input_, F_GETFL);
       if (flags < 0 || fcntl(input_, F_SETFL, flags | O_NONBLOCK) < 0)
         throw std::runtime_error("tokenizer input nonblocking setup failed");
-      json ready = json::parse(read_line());
+      json ready = json::parse(read_line(deadline));
       if (!ready.value("ready", false))
         throw std::runtime_error("tokenizer startup: " + ready.value("error", "no ready response"));
       incremental_.store(ready.value("incremental", false),
                          std::memory_order_relaxed);
     } catch (...) {
-      stop_child();
+      (void)stop_child(deadline);
       throw;
     }
   }
 
-  static int write_deadline_ms() noexcept {
+  static int transaction_deadline_ms() noexcept {
 #ifdef HERMES_ADMISSION_CPU_ONLY
-    // Shortening is available only to the isolated host fake backend;
-    // production CUDA always enforces its fixed 15-second total deadline.
+    // Keep the earlier test-only name for existing CPU deadline regression.
+    // Production CUDA always uses one fixed 15-second WHOLE-operation budget.
     const char* test = std::getenv("HERMES_TEST_TOKENIZER_WRITE_TIMEOUT_MS");
     if (test && *test) {
+      for (const char* p = test; *p; ++p)
+        if (*p < '0' || *p > '9') return 15000;
       char* end = nullptr;
       errno = 0;
       long value = std::strtol(test, &end, 10);
@@ -284,19 +328,22 @@ class TokenizerBridge {
     return 15000;
   }
 
-  static bool write_all(int fd, const char* data, std::size_t size) {
-    const auto deadline = Clock::now() +
-        std::chrono::milliseconds(write_deadline_ms());
+  static bool write_all(int fd, const char* data, std::size_t size,
+                        Deadline deadline) {
     while (size) {
+      if (g_shutdown.load(std::memory_order_relaxed)) return false;
       const auto now = Clock::now();
       if (now >= deadline) return false;
       const auto remaining = std::chrono::duration_cast<
           std::chrono::milliseconds>(deadline - now).count();
       if (remaining <= 0) return false;
       pollfd watch{fd, POLLOUT, 0};
-      const int ready = poll(&watch, 1, static_cast<int>(remaining));
+      // Short poll slices let SIGTERM drain handlers promptly, rather than
+      // waiting for a full 15-second POLLOUT deadline while holding mutex_.
+      const int ready = poll(&watch, 1, static_cast<int>(std::min<std::int64_t>(remaining, 50)));
       if (ready < 0 && errno == EINTR) continue;
-      if (ready <= 0 || (watch.revents & (POLLERR | POLLHUP | POLLNVAL)))
+      if (ready == 0) continue;
+      if (ready < 0 || (watch.revents & (POLLERR | POLLHUP | POLLNVAL)))
         return false;
       if (!(watch.revents & POLLOUT)) continue;
       const ssize_t n = write(fd, data, size);
@@ -309,11 +356,12 @@ class TokenizerBridge {
     return true;
   }
 
-  std::string read_line() {
-    // A child may trickle one byte every 14 seconds. Bound the entire
-    // response transaction instead of resetting the timeout after fragments.
-    const auto deadline = Clock::now() + std::chrono::seconds(15);
+  std::string read_line(Deadline deadline) {
+    // Shared with mutex acquisition, write, restart and retry: no fragment or
+    // child startup may reset the caller's one monotonic deadline.
     for (;;) {
+      if (g_shutdown.load(std::memory_order_relaxed))
+        throw TokenizerShutdownFailure("tokenizer shutting down");
       const std::size_t newline = pending_.find('\n');
       if (newline != std::string::npos) {
         std::string line = pending_.substr(0, newline);
@@ -327,10 +375,10 @@ class TokenizerBridge {
       const auto remaining = std::chrono::duration_cast<
           std::chrono::milliseconds>(deadline - now).count();
       if (remaining <= 0) throw std::runtime_error("tokenizer bridge timed out");
-      const int ready = poll(&watch, 1, static_cast<int>(remaining));
+      const int ready = poll(&watch, 1, static_cast<int>(std::min<std::int64_t>(remaining, 50)));
       if (ready < 0 && errno == EINTR) continue;
       if (ready < 0) throw std::runtime_error("tokenizer bridge poll failed");
-      if (ready == 0) throw std::runtime_error("tokenizer bridge timed out");
+      if (ready == 0) continue;
       if (watch.revents & (POLLERR | POLLNVAL))
         throw std::runtime_error("tokenizer bridge pipe failed");
       char buffer[4096];
@@ -343,24 +391,100 @@ class TokenizerBridge {
   }
 
   json call(const json& request) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // Start BEFORE serializing or waiting for the shared tokenizer lock.
+    const Deadline deadline = Clock::now() +
+        std::chrono::milliseconds(transaction_deadline_ms());
+    if (g_shutdown.load(std::memory_order_relaxed))
+      throw TokenizerShutdownFailure("tokenizer shutting down");
+    std::unique_lock<std::timed_mutex> lock(mutex_, std::defer_lock);
+    while (!lock.owns_lock()) {
+      if (g_shutdown.load(std::memory_order_relaxed))
+        throw TokenizerShutdownFailure("tokenizer shutting down");
+      const auto now = Clock::now();
+      if (now >= deadline)
+        throw TokenizerTransportFailure("tokenizer mutex deadline exceeded");
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+      if (remaining.count() <= 0)
+        throw TokenizerTransportFailure("tokenizer mutex deadline exceeded");
+      (void)lock.try_lock_for(std::min(std::chrono::milliseconds(50), remaining));
+    }
+    // Retain the old one-request-at-a-time serialization memory bound:
+    // 64 HTTP workers must not simultaneously hold 64 large JSON dumps.
     const std::string line = request.dump() + "\n";
+    if (g_shutdown.load(std::memory_order_relaxed))
+      throw TokenizerShutdownFailure("tokenizer shutting down");
+    if (Clock::now() >= deadline)
+      throw TokenizerTransportFailure("tokenizer operation timed out");
+    const std::string op = request.value("op", "");
+    const bool retry = op == "encode" || op == "decode";
+    // Give idempotent requests a bounded second opportunity. Both attempts
+    // share the SAME absolute deadline: the first gets at most half of the
+    // budget remaining after mutex acquisition, leaving time for relaunch.
+    // Stateful stream_* operations get the full budget and are never replayed.
+    Deadline attempt_deadline = retry
+        ? Clock::now() + (deadline - Clock::now()) / 2 : deadline;
     auto transact = [&]() {
-      if (input_ < 0 || !write_all(input_, line.data(), line.size()))
+      if (g_shutdown.load(std::memory_order_relaxed))
+        throw TokenizerShutdownFailure("tokenizer shutting down");
+      if (Clock::now() >= deadline)
+        throw TokenizerTransportFailure("tokenizer operation timed out");
+      if (input_ < 0) throw std::runtime_error("tokenizer bridge writer unavailable");
+      if (!write_all(input_, line.data(), line.size(), attempt_deadline)) {
+        if (g_shutdown.load(std::memory_order_relaxed))
+          throw TokenizerShutdownFailure("tokenizer shutting down");
         throw std::runtime_error("tokenizer bridge write failed");
-      return json::parse(read_line());
+      }
+      json reply = json::parse(read_line(attempt_deadline));
+      // A helper's explicit {"error": string} is a template/client failure.
+      // A syntactically valid but malformed *success* payload is instead a
+      // broken bridge protocol: do not misreport it as HTTP 400 user input.
+      if (!reply.is_object())
+        throw std::runtime_error("tokenizer bridge non-object response");
+      if (reply.contains("error")) {
+        if (!reply["error"].is_string())
+          throw std::runtime_error("tokenizer bridge malformed error response");
+        return reply;
+      }
+      const auto is_string = [&](const char* field) {
+        return reply.contains(field) && reply[field].is_string();
+      };
+      if (op == "encode") {
+        if (!reply.contains("ids") || !reply["ids"].is_array())
+          throw std::runtime_error("tokenizer bridge malformed IDs response");
+        for (const auto& id : reply["ids"]) {
+          if (!id.is_number_integer() ||
+              (id.is_number_unsigned()
+                ? id.get<std::uint64_t>() >= static_cast<std::uint64_t>(kVocab)
+                : id.get<std::int64_t>() < 0 || id.get<std::int64_t>() >= kVocab))
+            throw std::runtime_error("tokenizer bridge malformed token ID");
+        }
+      } else if ((op == "decode" && !is_string("text")) ||
+                 (op == "stream_push" && !is_string("delta")) ||
+                 (op == "stream_finish" && !is_string("tail")) ||
+                 (op == "stream_start" &&
+                    (!reply.contains("started") || reply["started"] != true)) ||
+                 (op == "stream_abort" &&
+                    (!reply.contains("aborted") || reply["aborted"] != true))) {
+        throw std::runtime_error("tokenizer bridge malformed operation response");
+      }
+      return reply;
     };
     json response;
     try {
       response = transact();
     } catch (const std::exception& e) {
       const std::string failure = e.what();
+      const bool interrupted_by_shutdown =
+          dynamic_cast<const TokenizerShutdownFailure*>(&e) != nullptr;
       // Encode and full decode are idempotent. A broken bridge can be
       // restarted and retried once. Stream state must fail closed.
-      const std::string op = request.value("op", "");
-      const bool retry = op == "encode" || op == "decode";
-      stop_child();
-      try { launch_child(); }
+      if (!stop_child(deadline))
+        throw TokenizerTransportFailure("tokenizer child could not be reaped before deadline");
+      if (interrupted_by_shutdown)
+        throw TokenizerShutdownFailure("tokenizer shutting down");
+      if (g_shutdown.load(std::memory_order_relaxed) || Clock::now() >= deadline)
+        throw TokenizerTransportFailure("tokenizer operation cancelled or deadline exceeded");
+      try { launch_child(deadline); }
       catch (const std::exception& restart) {
         throw TokenizerTransportFailure(
             "tokenizer unavailable: " + std::string(restart.what()));
@@ -368,19 +492,24 @@ class TokenizerBridge {
       if (!retry)
         throw TokenizerTransportFailure(
             "tokenizer state lost after restart: " + failure);
+      attempt_deadline = deadline;
       try {
         response = transact();
       } catch (const std::exception& second_failure) {
         // Once both bounded attempts fail, close the child before returning
         // the infrastructure failure. Never leave an unresponsive writer
         // behind to consume the next client's callback.
-        stop_child();
+        (void)stop_child(deadline);
         throw TokenizerTransportFailure(
             "tokenizer unavailable after retry: " +
             std::string(second_failure.what()));
       }
     }
-    if (response.contains("error")) throw std::runtime_error(response.value("error", "tokenizer error"));
+    if (g_shutdown.load(std::memory_order_relaxed))
+      throw TokenizerShutdownFailure("tokenizer shutting down");
+    if (Clock::now() >= deadline)
+      throw TokenizerTransportFailure("tokenizer operation deadline exceeded");
+    if (response.contains("error")) throw std::runtime_error(response["error"].get<std::string>());
     return response;
   }
 
@@ -390,7 +519,7 @@ class TokenizerBridge {
   int input_ = -1, output_ = -1;
   std::string pending_;
   std::atomic<bool> incremental_{false};
-  std::mutex mutex_;
+  std::timed_mutex mutex_;
 };
 
 struct Metrics {
@@ -401,6 +530,111 @@ struct Metrics {
   std::atomic<std::uint64_t> prefill_failed{0}, prefill_prompt_tokens{0};
 };
 
+struct AdmissionState {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::size_t> users;
+  long double tokens = 0;
+  Clock::time_point last_refill = Clock::now();
+};
+
+class AdmissionLease {
+ public:
+  AdmissionLease(std::shared_ptr<AdmissionState> state, const std::string& key)
+      : state_(std::move(state)), key_(key) {}
+  AdmissionLease(const AdmissionLease&) = delete;
+  AdmissionLease& operator=(const AdmissionLease&) = delete;
+
+  ~AdmissionLease() {
+    if (!active_) return;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    auto it = state_->users.find(key_);
+    if (it != state_->users.end() && --it->second == 0) state_->users.erase(it);
+  }
+
+  void activate() noexcept { active_ = true; }
+
+ private:
+  std::shared_ptr<AdmissionState> state_;
+  std::string key_;
+  bool active_ = false;
+};
+
+enum class AdmissionRejection { none, global_rate, per_user };
+
+struct AdmissionResult {
+  AdmissionRejection rejection = AdmissionRejection::none;
+  int retry_after = 0;
+  std::shared_ptr<AdmissionLease> lease;
+};
+
+class AdmissionLimiter {
+ public:
+  explicit AdmissionLimiter(const Config& cfg)
+      : requests_per_minute_(cfg.requests_per_minute),
+        max_inflight_per_user_(cfg.max_inflight_per_user) {
+    if (requests_per_minute_ || max_inflight_per_user_) {
+      state_ = std::make_shared<AdmissionState>();
+      state_->tokens = static_cast<long double>(requests_per_minute_);
+    }
+  }
+
+  AdmissionResult admit(const std::string& user_key) {
+    AdmissionResult result;
+    if (!state_) return result;
+
+    std::shared_ptr<AdmissionLease> lease;
+    if (max_inflight_per_user_)
+      lease = std::make_shared<AdmissionLease>(state_, user_key);
+
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    auto user = state_->users.end();
+    bool inserted_user = false;
+    if (max_inflight_per_user_) {
+      user = state_->users.find(user_key);
+      if (user != state_->users.end() &&
+          user->second >= static_cast<std::size_t>(max_inflight_per_user_)) {
+        result.rejection = AdmissionRejection::per_user;
+        result.retry_after = 1;
+        return result;
+      }
+      if (user == state_->users.end()) {
+        auto inserted = state_->users.try_emplace(user_key, 0);
+        user = inserted.first;
+        inserted_user = inserted.second;
+      }
+    }
+
+    if (requests_per_minute_) {
+      const auto now = Clock::now();
+      const long double elapsed =
+          std::chrono::duration<long double>(now - state_->last_refill).count();
+      const long double capacity = static_cast<long double>(requests_per_minute_);
+      state_->tokens = std::min(capacity, state_->tokens + elapsed * capacity / 60.0L);
+      state_->last_refill = now;
+      if (state_->tokens < 1.0L) {
+        if (inserted_user) state_->users.erase(user);
+        result.rejection = AdmissionRejection::global_rate;
+        result.retry_after = std::max(
+            1, static_cast<int>(std::ceil((1.0L - state_->tokens) * 60.0L / capacity)));
+        return result;
+      }
+      state_->tokens -= 1.0L;
+    }
+
+    if (max_inflight_per_user_) {
+      ++user->second;
+      lease->activate();
+      result.lease = std::move(lease);
+    }
+    return result;
+  }
+
+ private:
+  int requests_per_minute_;
+  int max_inflight_per_user_;
+  std::shared_ptr<AdmissionState> state_;
+};
+
 struct Job {
   std::string id;
   std::string model;
@@ -408,15 +642,22 @@ struct Job {
   std::vector<int> output;
   std::string text;
   std::string decoded_text; // Unfiltered output, only needed for text stop sequences.
+  json tools = json::array();
+  json tool_calls = json::array();
   std::vector<std::string> stops;
   std::size_t sent_bytes = 0;
   std::string error;
   std::string callback_error; // Opt-in scheduler: fail closed after tokenizer error.
+  std::shared_ptr<AdmissionLease> admission_lease;
   json response;
   bool stream = false;
   bool include_usage = false;
+  bool tool_aware = false;
+  bool has_tool_calls = false;
   bool stop_matched = false;
   int max_new_tokens = 32;
+  pp2sampling::Config sampling;
+  pp2sampling::State sampling_state;
   int http_status = 200;
   std::size_t prompt_pos = 0;
   std::time_t created = 0;
@@ -434,6 +675,21 @@ struct Job {
   std::deque<std::string> stream_chunks;
   std::size_t stream_buffered_bytes = 0;
 };
+
+void retain_lease_until_json_response(
+    httplib::Response& res, const std::shared_ptr<AdmissionLease>& lease) {
+  if (!lease) return;
+  // Keep the same-user slot occupied until HTTP has written or closed response.
+  std::string body = std::move(res.body);
+  const std::size_t size = body.size();
+  res.set_content_provider(size, "application/json",
+      [lease, body = std::move(body)](std::size_t offset, std::size_t length,
+                                      httplib::DataSink& sink) {
+        (void)lease;
+        if (offset > body.size() || length > body.size() - offset) return false;
+        return sink.write(body.data() + offset, length);
+      });
+}
 
 #ifndef HERMES_ADMISSION_CPU_ONLY
 // The production adapter is defined by worker-6 and exclusively owns each
@@ -553,7 +809,12 @@ class Scheduler {
         return false;
       }
       jobs_[job->id] = job;
-      auto result = continuous_->enqueue({job->id, job->prompt, job->max_new_tokens});
+      pp2batch::ScheduledRequest request;
+      request.id = job->id;
+      request.prompt = job->prompt;
+      request.max_new_tokens = job->max_new_tokens;
+      request.sampling = job->sampling;
+      auto result = continuous_->enqueue(std::move(request));
       if (result.code != pp2batch::SubmitCode::accepted) {
         jobs_.erase(job->id);
         // A poisoned ready pump is NOT transient queue backpressure.
@@ -689,6 +950,14 @@ class Scheduler {
   }
 
  private:
+  bool cancel_stream_for_shutdown(const std::shared_ptr<Job>& job) noexcept {
+    if (!job->stream || !g_shutdown.load(std::memory_order_relaxed)) return false;
+    bool expected = false;
+    if (job->cancel.compare_exchange_strong(expected, true))
+      metrics_.cancelled.fetch_add(1);
+    return true;
+  }
+
   // The scheduler invokes this borrowed-ID hook if constructing/delivering
   // its terminal event throws. Never allocate, retain the ID, or call back
   // into tick()/shutdown(): a failed HTTP waiter must still be awakened.
@@ -762,6 +1031,7 @@ class Scheduler {
       if (job->done.load()) return;
       job->prompt_pos = event.prompt_consumed;
       job->output.push_back(event.token_id);
+      if (cancel_stream_for_shutdown(job)) { continuous_->cancel(job->id); return; }
       try {
         if (job->stream_started) {
           const std::string delta = tokenizer_.stream_push(job->id, event.token_id);
@@ -776,11 +1046,17 @@ class Scheduler {
           job->decoded_text = tokenizer_.decode(job->output);
           update_visible_text(*job, false);
         }
+      } catch (const TokenizerShutdownFailure& e) {
+        if (!cancel_stream_for_shutdown(job))
+          job->callback_error = std::string("tokenization failed: ") + e.what();
+        continuous_->cancel(job->id);
+        return;
       } catch (const std::exception& e) {
         job->callback_error = std::string("tokenization failed: ") + e.what();
         continuous_->cancel(job->id);
         return;
       }
+      if (cancel_stream_for_shutdown(job)) { continuous_->cancel(job->id); return; }
       if (job->stop_matched || job->cancel.load()) continuous_->cancel(job->id);
       return;
     }
@@ -899,7 +1175,7 @@ class Scheduler {
   }
 
   void stream_text(const std::shared_ptr<Job>& job) {
-    if (!job->stream || job->cancel.load()) return;
+    if (!job->stream || job->cancel.load() || job->tool_aware) return;
     // The ByteLevel stream bridge releases only complete, stable UTF-8
     // codepoints; unsupported decoders emit the entire text at completion.
     std::lock_guard<std::mutex> lock(job->mutex);
@@ -915,6 +1191,35 @@ class Scheduler {
       }
       return;
     }
+    job->sent_bytes = job->text.size();
+  }
+
+  // The scheduler already sent the assistant-role frame. Hold the first data
+  // delta until the complete Qwen tool-aware answer is decoded and parsed.
+  void stream_tool_aware(const std::shared_ptr<Job>& job) {
+    if (!job->stream || job->cancel.load()) return;
+    std::lock_guard<std::mutex> lock(job->mutex);
+    auto enqueue = [&](json delta) {
+      if (push_stream_locked(*job, chunk(*job, std::move(delta), nullptr))) return true;
+      bool expected = false;
+      if (job->cancel.compare_exchange_strong(expected, true)) {
+        metrics_.cancelled.fetch_add(1);
+        metrics_.stream_backpressure.fetch_add(1);
+      }
+      return false;
+    };
+    json delta = json::object();
+    if (!job->text.empty()) delta["content"] = job->text;
+    if (job->has_tool_calls) {
+      json calls = json::array();
+      for (std::size_t i = 0; i < job->tool_calls.size(); ++i) {
+        json call = job->tool_calls[i];
+        call["index"] = i;
+        calls.push_back(std::move(call));
+      }
+      delta["tool_calls"] = std::move(calls);
+    }
+    if (!delta.empty()) (void)enqueue(std::move(delta));
     job->sent_bytes = job->text.size();
   }
 
@@ -934,24 +1239,60 @@ class Scheduler {
   void complete_impl(const std::shared_ptr<Job>& job, int status, std::string error,
                      const std::string& finish_reason) {
     if (job->state_ready) { pp2::decode_free(job->state); job->state_ready = false; }
-    const bool was_cancelled = job->cancel.load();
+    bool was_cancelled = job->cancel.load();
     if (was_cancelled && status == 200) error.clear();
     const bool was_incremental = job->stream_started;
+    bool was_admitted = false;
+    {
+      // `admitted` belongs to job->mutex. A pre-admission failure or queued
+      // request must never masquerade as a successful cancelled SSE stream.
+      std::lock_guard<std::mutex> lock(job->mutex);
+      was_admitted = job->admitted;
+    }
+    // SIGTERM has already cancelled the admitted SSE request. stream_push()
+    // publishes only complete UTF-8 codepoints; preserve those committed
+    // chunks, and do not start a new tokenizer transaction after shutdown.
+    // This exception is NOT available to normal cancellation, non-stream
+    // jobs, or requests that were already failing before the signal.
+    const auto shutdown_sse_cancel = [&]() noexcept {
+      if (status != 200 || !was_admitted || !job->stream ||
+          !g_shutdown.load(std::memory_order_relaxed)) return false;
+      // The signal may race an already successful in-flight token or the
+      // normal finish path before Scheduler::stop() sets job->cancel.
+      // Commit the cancellation exactly once, never a false "length" finish.
+      if (!was_cancelled) {
+        bool expected = false;
+        if (job->cancel.compare_exchange_strong(expected, true))
+          metrics_.cancelled.fetch_add(1);
+        was_cancelled = true;
+      }
+      error.clear();
+      return true;
+    };
     if (was_incremental) {
-      try {
-        if (status == 200) {
-          std::string tail = tokenizer_.stream_finish(job->id);
-          if (job->stops.empty()) job->text += tail;
-          else job->decoded_text += tail;
+      if (!shutdown_sse_cancel()) {
+        try {
+          if (status == 200) {
+            std::string tail = tokenizer_.stream_finish(job->id);
+            if (job->stops.empty()) job->text += tail;
+            else job->decoded_text += tail;
+          }
+          else tokenizer_.stream_abort(job->id);
+        } catch (const TokenizerShutdownFailure& e) {
+          // Narrow signal race: the transaction began just before SIGTERM.
+          // All other tokenizer faults still produce an error SSE terminal.
+          if (!shutdown_sse_cancel()) {
+            status = 500;
+            error = std::string("incremental decoder finalization failed: ") + e.what();
+          }
+        } catch (const std::exception& e) {
+          status = 500;
+          error = std::string("incremental decoder finalization failed: ") + e.what();
         }
-        else tokenizer_.stream_abort(job->id);
-      } catch (const std::exception& e) {
-        status = 500;
-        error = std::string("incremental decoder finalization failed: ") + e.what();
       }
       job->stream_started = false;
     }
-    if (status == 200) {
+    if (status == 200 && !shutdown_sse_cancel()) {
       try {
         // One reference decode verifies exact final parity (also for invalid
         // Unicode / byte fallback) and serves non-stream clients directly.
@@ -965,9 +1306,39 @@ class Scheduler {
           update_visible_text(*job, true);
         }
       }
-      catch (const std::exception& e) { status = 500; error = std::string("detokenization failed: ") + e.what(); }
+      catch (const TokenizerShutdownFailure& e) {
+        if (!shutdown_sse_cancel()) {
+          status = 500;
+          error = std::string("detokenization failed: ") + e.what();
+        }
+      }
+      catch (const std::exception& e) {
+        status = 500;
+        error = std::string("detokenization failed: ") + e.what();
+      }
     }
-    if (status == 200) stream_text(job);
+    if (status == 200 && job->tool_aware && !was_cancelled) {
+      const auto parsed = hermes_tool_calls::parse_generated(job->text, job->tools, job->id);
+      if (!parsed.error.empty()) {
+        status = 500;
+        error = "tool-call response could not be parsed: " + parsed.error;
+      } else {
+        job->text = parsed.content;
+        if (parsed.found) {
+          job->tool_calls = parsed.calls;
+          job->has_tool_calls = true;
+        }
+      }
+    }
+    if (status == 200) {
+      if (job->tool_aware) stream_tool_aware(job);
+      else stream_text(job);
+    }
+    if (job->cancel.load()) was_cancelled = true;
+    if (was_cancelled) {
+      job->has_tool_calls = false;
+      job->tool_calls = json::array();
+    }
 
 #ifdef HERMES_ADMISSION_CPU_ONLY
     // Mock-server-only failpoint. Proves a terminal JSON/stream allocation
@@ -980,10 +1351,15 @@ class Scheduler {
 #endif
 
     if (status == 200) {
-      const std::string reason = was_cancelled ? "cancelled" : (job->stop_matched ? "stop" : finish_reason);
+      const std::string reason = was_cancelled ? "cancelled"
+          : (job->has_tool_calls ? "tool_calls" : (job->stop_matched ? "stop" : finish_reason));
+      json message = {{"role", "assistant"},
+                      {"content", job->has_tool_calls && job->text.empty()
+                          ? json(nullptr) : json(job->text)}};
+      if (job->has_tool_calls) message["tool_calls"] = job->tool_calls;
       job->response = {
         {"id", job->id}, {"object", "chat.completion"}, {"created", job->created}, {"model", job->model},
-        {"choices", json::array({{{"index", 0}, {"message", {{"role", "assistant"}, {"content", job->text}}}, {"finish_reason", reason}}})},
+        {"choices", json::array({{{"index", 0}, {"message", std::move(message)}, {"finish_reason", reason}}})},
         {"usage", {{"prompt_tokens", job->prompt.size()}, {"completion_tokens", job->output.size()},
                     {"total_tokens", job->prompt.size() + job->output.size()}}}
       };
@@ -997,7 +1373,8 @@ class Scheduler {
     if (job->stream) {
       if (status == 200) {
         const char* reason = was_cancelled ? "cancelled"
-            : (job->stop_matched ? "stop" : finish_reason.c_str());
+            : (job->has_tool_calls ? "tool_calls"
+               : (job->stop_matched ? "stop" : finish_reason.c_str()));
         terminal_sse = "data: " + chunk(*job, json::object(), reason).dump() + "\n\n";
 #ifdef HERMES_ADMISSION_CPU_ONLY
         // Inject after the normal success frame has been locally built but
@@ -1097,6 +1474,10 @@ class Scheduler {
       complete(job, 500, kStreamAllocationError, "length");
       return true;
     }
+    if (cancel_stream_for_shutdown(job)) {
+      complete(job, 200, {}, "cancelled");
+      return true;
+    }
     if (job->stream_started) {
       try {
         const std::string delta = tokenizer_.stream_push(job->id, token);
@@ -1110,6 +1491,10 @@ class Scheduler {
       } catch (const std::bad_alloc&) {
         complete(job, 500, kStreamAllocationError, "length");
         return true;
+      } catch (const TokenizerShutdownFailure& e) {
+        if (cancel_stream_for_shutdown(job)) complete(job, 200, {}, "cancelled");
+        else complete(job, 500, std::string("incremental detokenization failed: ") + e.what(), "length");
+        return true;
       } catch (const std::exception& e) {
         complete(job, 500, std::string("incremental detokenization failed: ") + e.what(), "length");
         return true;
@@ -1120,10 +1505,18 @@ class Scheduler {
       try {
         job->decoded_text = tokenizer_.decode(job->output);
         update_visible_text(*job, false);
+      } catch (const TokenizerShutdownFailure& e) {
+        if (cancel_stream_for_shutdown(job)) complete(job, 200, {}, "cancelled");
+        else complete(job, 500, std::string("stop decoding failed: ") + e.what(), "length");
+        return true;
       } catch (const std::exception& e) {
         complete(job, 500, std::string("stop decoding failed: ") + e.what(), "length");
         return true;
       }
+    }
+    if (cancel_stream_for_shutdown(job)) {
+      complete(job, 200, {}, "cancelled");
+      return true;
     }
     if (job->stop_matched || token == eos_) {
       complete(job, 200, {}, "stop");
@@ -1186,21 +1579,11 @@ class Scheduler {
     const float* last = use_chunks ? logits.data() :
         logits.data() + (job->prompt.size() - 1) * static_cast<std::size_t>(kVocab);
     int token = -1;
-    float best = -std::numeric_limits<float>::infinity();
-    for (int t = 0; t < kVocab; ++t) {
-      if (!std::isfinite(last[t])) {
-        metrics_.prefill_failed.fetch_add(1);
-        complete(job, 500, "PP2 seeded prefill non-finite final logit", "length");
-        return true;
-      }
-      if (last[t] > best) {
-        best = last[t];
-        token = t;
-      }
-    }
-    if (token < 0) {
+    if (!pp2sampling::select(std::span<const float>(last, kVocab),
+                             job->sampling, job->sampling_state, token, error)) {
       metrics_.prefill_failed.fetch_add(1);
-      complete(job, 500, "PP2 seeded prefill greedy selection failed", "length");
+      complete(job, 500, "PP2 seeded prefill token selection failed: " + error,
+               "length");
       return true;
     }
     // The prompt is now entirely represented in GDN/conv/KV. The NEXT
@@ -1323,19 +1706,24 @@ class Scheduler {
       for (std::size_t i = 0; i < batch.size(); ++i) {
         auto& job = batch[i];
         if (job->cancel.load()) { complete(job, 200, {}, "cancelled"); finished.push_back(job); continue; }
-        if (logits[i].empty()) { complete(job, 500, "PP2 decode failed: " + errors[i], "length"); finished.push_back(job); continue; }
+        if (logits[i].size() != static_cast<std::size_t>(kVocab)) {
+          complete(job, 500, "PP2 decode failed: " +
+                   (errors[i].empty() ? "unexpected logits size" : errors[i]),
+                   "length");
+          finished.push_back(job);
+          continue;
+        }
         if (job->prompt_pos < job->prompt.size()) {
           ++job->prompt_pos;
           if (job->prompt_pos < job->prompt.size()) continue;
         }
         int token = -1;
-        float best = -std::numeric_limits<float>::infinity();
-        for (std::size_t t = 0; t < logits[i].size(); ++t) {
-          const float value = logits[i][t];
-          if (!std::isfinite(value)) { errors[i] = "non-finite logit at token " + std::to_string(t); break; }
-          if (value > best) { best = value; token = static_cast<int>(t); }
+        if (!pp2sampling::select(logits[i], job->sampling,
+                                 job->sampling_state, token, errors[i])) {
+          complete(job, 500, "token selection failed: " + errors[i], "length");
+          finished.push_back(job);
+          continue;
         }
-        if (token < 0) { complete(job, 500, "greedy selection failed: " + errors[i], "length"); finished.push_back(job); continue; }
         if (legacy_token(job, token)) finished.push_back(job);
       }
       if (!finished.empty()) {
@@ -1365,7 +1753,6 @@ class Scheduler {
   std::thread worker_;
 };
 
-std::atomic<bool> g_shutdown{false};
 void signal_shutdown(int) { g_shutdown.store(true); }
 
 void set_error(httplib::Response& res, int status, const std::string& message,
@@ -1407,8 +1794,8 @@ bool is_loopback(const std::string& host) {
 
 bool unsupported(const json& body, httplib::Response& res) {
   static const std::set<std::string> allowed = {
-    "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "n",
-    "stream", "stream_options", "stop", "reasoning", "presence_penalty", "frequency_penalty", "user"
+    "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "seed", "n",
+    "stream", "stream_options", "stop", "reasoning", "presence_penalty", "frequency_penalty", "user", "tools"
   };
   for (auto it = body.begin(); it != body.end(); ++it) {
     if (!allowed.count(it.key())) {
@@ -1419,6 +1806,127 @@ bool unsupported(const json& body, httplib::Response& res) {
   return false;
 }
 
+bool read_tools(const json& body, json& tools, httplib::Response& res) {
+  tools = json::array();
+  if (!body.contains("tools") || body["tools"].is_null()) return true;
+  if (!body["tools"].is_array()) {
+    set_error(res, 400, "tools must be an array", "invalid_request_error", "tools", "invalid_type");
+    return false;
+  }
+  if (body["tools"].size() > 64) {
+    set_error(res, 400, "tools may contain at most 64 function definitions",
+              "invalid_request_error", "tools", "invalid_value");
+    return false;
+  }
+  std::set<std::string> names;
+  for (std::size_t i = 0; i < body["tools"].size(); ++i) {
+    const auto& tool = body["tools"][i];
+    const std::string path = "tools[" + std::to_string(i) + "]";
+    if (!tool.is_object()) {
+      set_error(res, 400, "tool definition must be an object", "invalid_request_error", path, "invalid_type");
+      return false;
+    }
+    for (auto it = tool.begin(); it != tool.end(); ++it) {
+      if (it.key() != "type" && it.key() != "function") {
+        set_error(res, 400, "tool key is not supported", "invalid_request_error",
+                  path + "." + it.key(), "unsupported_parameter");
+        return false;
+      }
+    }
+    if (!tool.contains("type") || !tool["type"].is_string() ||
+        !tool.contains("function") || !tool["function"].is_object()) {
+      set_error(res, 400, "function tools require string type and object function",
+                "invalid_request_error", path, "invalid_value");
+      return false;
+    }
+    if (tool["type"] != "function") {
+      set_error(res, 400, "only function tools are supported", "invalid_request_error",
+                path + ".type", "unsupported_value");
+      return false;
+    }
+    const auto& function = tool["function"];
+    for (auto it = function.begin(); it != function.end(); ++it) {
+      if (it.key() != "name" && it.key() != "description" && it.key() != "parameters") {
+        set_error(res, 400, "function option is not supported", "invalid_request_error",
+                  path + ".function." + it.key(), "unsupported_parameter");
+        return false;
+      }
+    }
+    if (!function.contains("name") || !function["name"].is_string() ||
+        !hermes_tool_calls::valid_function_name(function["name"].get_ref<const std::string&>())) {
+      set_error(res, 400, "function name must contain 1..64 letters, digits, '_' or '-'",
+                "invalid_request_error", path + ".function.name", "invalid_value");
+      return false;
+    }
+    const std::string name = function["name"].get<std::string>();
+    if (!names.insert(name).second) {
+      set_error(res, 400, "function names must be unique", "invalid_request_error",
+                path + ".function.name", "invalid_value");
+      return false;
+    }
+    if (function.contains("description") && !function["description"].is_string()) {
+      set_error(res, 400, "function description must be a string", "invalid_request_error",
+                path + ".function.description", "invalid_type");
+      return false;
+    }
+    if (function.contains("parameters")) {
+      const auto& parameters = function["parameters"];
+      if (!parameters.is_object()) {
+        set_error(res, 400, "function parameters must be a JSON Schema object",
+                  "invalid_request_error", path + ".function.parameters", "invalid_type");
+        return false;
+      }
+      if (parameters.contains("properties")) {
+        if (!parameters["properties"].is_object()) {
+          set_error(res, 400, "function parameter properties must be an object",
+                    "invalid_request_error", path + ".function.parameters.properties", "invalid_type");
+          return false;
+        }
+        for (auto it = parameters["properties"].begin(); it != parameters["properties"].end(); ++it) {
+          if (it.key().empty() || it.key().find_first_of(">\r\n") != std::string::npos) {
+            set_error(res, 400, "parameter names cannot contain '>', CR, or LF",
+                      "invalid_request_error", path + ".function.parameters.properties", "invalid_value");
+            return false;
+          }
+        }
+      }
+    }
+    tools.push_back(tool);
+  }
+  return true;
+}
+
+bool read_message_content(const json& value, json& content, httplib::Response& res,
+                          const std::string& param, bool allow_null = false) {
+  if (value.is_string()) {
+    content = value;
+    return true;
+  }
+  if (allow_null && value.is_null()) {
+    content = nullptr;
+    return true;
+  }
+  if (value.is_array() && !value.empty()) {
+    std::string joined;
+    for (const auto& part : value) {
+      if (!part.is_object() || part.size() != 2 ||
+          !part.contains("type") || !part["type"].is_string() ||
+          part["type"] != "text" || !part.contains("text") ||
+          !part["text"].is_string()) {
+        set_error(res, 400, "only text content parts are supported", "invalid_request_error",
+                  param, "unsupported_value");
+        return false;
+      }
+      joined += part["text"].get<std::string>();
+    }
+    content = std::move(joined);
+    return true;
+  }
+  set_error(res, 400, "content must be a string or non-empty text-parts array",
+            "invalid_request_error", param, "unsupported_value");
+  return false;
+}
+
 bool read_messages(const json& body, json& messages, httplib::Response& res) {
   auto it = body.find("messages");
   if (it == body.end() || !it->is_array() || it->empty()) {
@@ -1426,14 +1934,162 @@ bool read_messages(const json& body, json& messages, httplib::Response& res) {
     return false;
   }
   messages = json::array();
-  for (const auto& message : *it) {
-    if (!message.is_object() || !message.contains("role") || !message.contains("content") ||
-        !message["role"].is_string() || message.size() > 3 ||
-        (message.size() == 3 && (!message.contains("name") || !message["name"].is_string()))) {
+  std::unordered_map<std::string, std::string> tool_call_names;
+  std::set<std::string> tool_results;
+  std::vector<std::string> active_tool_calls;
+  std::unordered_map<std::string, json> pending_tool_results;
+  auto flush_tool_results = [&]() {
+    for (const auto& id : active_tool_calls) {
+      const auto result = pending_tool_results.find(id);
+      if (result != pending_tool_results.end())
+        messages.push_back(std::move(result->second));
+    }
+    active_tool_calls.clear();
+    pending_tool_results.clear();
+  };
+  for (std::size_t message_index = 0; message_index < it->size(); ++message_index) {
+    const auto& message = (*it)[message_index];
+    const std::string path = "messages[" + std::to_string(message_index) + "]";
+    if (!message.is_object() || !message.contains("role") || !message["role"].is_string()) {
       set_error(res, 400, "messages require role, text content, and optional string name", "invalid_request_error", "messages", "unsupported_value");
       return false;
     }
     std::string role = message["role"].get<std::string>();
+    if (role != "tool") flush_tool_results();
+    if (role == "assistant" && message.contains("tool_calls")) {
+      static const std::set<std::string> allowed = {"role", "content", "name", "tool_calls"};
+      for (auto field = message.begin(); field != message.end(); ++field) {
+        if (!allowed.count(field.key())) {
+          set_error(res, 400, "assistant message field is not supported", "invalid_request_error",
+                    path + "." + field.key(), "unsupported_parameter");
+          return false;
+        }
+      }
+      if (message.contains("name") && !message["name"].is_string()) {
+        set_error(res, 400, "message name must be a string", "invalid_request_error",
+                  path + ".name", "invalid_type");
+        return false;
+      }
+      if (!message["tool_calls"].is_array() || message["tool_calls"].empty() ||
+          message["tool_calls"].size() > 64) {
+        set_error(res, 400, "assistant tool_calls must be an array of 1..64 calls",
+                  "invalid_request_error", "messages.tool_calls", "invalid_value");
+        return false;
+      }
+      json content = nullptr;
+      if (message.contains("content") &&
+          !read_message_content(message["content"], content, res,
+                                path + ".content", true)) return false;
+      json calls = json::array();
+      std::vector<std::string> declared_tool_calls;
+      for (const auto& call : message["tool_calls"]) {
+        if (!call.is_object()) {
+          set_error(res, 400, "tool call requires id, type=function, and function object",
+                    "invalid_request_error", "messages.tool_calls", "invalid_value");
+          return false;
+        }
+        for (auto field = call.begin(); field != call.end(); ++field) {
+          if (field.key() != "id" && field.key() != "type" && field.key() != "function") {
+            set_error(res, 400, "tool call field is not supported", "invalid_request_error",
+                      "messages.tool_calls." + field.key(), "unsupported_parameter");
+            return false;
+          }
+        }
+        if (call.size() != 3 || !call.contains("id") || !call.contains("type") ||
+            !call.contains("function") || !call["id"].is_string() ||
+            !call["type"].is_string() || call["type"] != "function" ||
+            !call["function"].is_object()) {
+          set_error(res, 400, "tool call requires id, type=function, and function object",
+                    "invalid_request_error", "messages.tool_calls", "invalid_value");
+          return false;
+        }
+        const std::string id = call["id"].get<std::string>();
+        const auto& function = call["function"];
+        for (auto field = function.begin(); field != function.end(); ++field) {
+          if (field.key() != "name" && field.key() != "arguments") {
+            set_error(res, 400, "tool function field is not supported", "invalid_request_error",
+                      "messages.tool_calls.function." + field.key(), "unsupported_parameter");
+            return false;
+          }
+        }
+        if (id.empty() || id.size() > 128 || function.size() != 2 ||
+            !function.contains("name") || !function.contains("arguments") ||
+            !function["name"].is_string() || !function["arguments"].is_string() ||
+            !hermes_tool_calls::valid_function_name(function["name"].get_ref<const std::string&>())) {
+          set_error(res, 400, "tool call function requires a valid name and JSON arguments string",
+                    "invalid_request_error", "messages.tool_calls", "invalid_value");
+          return false;
+        }
+        const std::string name = function["name"].get<std::string>();
+        if (!tool_call_names.emplace(id, name).second) {
+          set_error(res, 400, "tool call IDs must be unique", "invalid_request_error",
+                    "messages.tool_calls.id", "invalid_value");
+          return false;
+        }
+        declared_tool_calls.push_back(id);
+        json arguments = json::object();
+        const std::string argument_text = function["arguments"].get<std::string>();
+        if (!argument_text.empty()) {
+          try { arguments = json::parse(argument_text); }
+          catch (...) {
+            set_error(res, 400, "tool call arguments must contain a JSON object",
+                      "invalid_request_error", "messages.tool_calls", "invalid_value");
+            return false;
+          }
+          if (!arguments.is_object()) {
+            set_error(res, 400, "tool call arguments must contain a JSON object",
+                      "invalid_request_error", "messages.tool_calls", "invalid_value");
+            return false;
+          }
+        }
+        calls.push_back({{"id", id}, {"type", "function"},
+                         {"function", {{"name", name}, {"arguments", std::move(arguments)}}}});
+      }
+      messages.push_back({{"role", "assistant"}, {"content", std::move(content)},
+                          {"tool_calls", std::move(calls)}});
+      active_tool_calls = std::move(declared_tool_calls);
+      continue;
+    }
+    if (role == "tool") {
+      static const std::set<std::string> allowed = {"role", "content", "name", "tool_call_id"};
+      for (auto field = message.begin(); field != message.end(); ++field) {
+        if (!allowed.count(field.key())) {
+          set_error(res, 400, "tool message field is not supported", "invalid_request_error",
+                    path + "." + field.key(), "unsupported_parameter");
+          return false;
+        }
+      }
+      if (!message.contains("content") || !message.contains("tool_call_id") ||
+          !message["tool_call_id"].is_string() ||
+          (message.contains("name") && !message["name"].is_string())) {
+        set_error(res, 400, "tool message requires content and string tool_call_id",
+                  "invalid_request_error", path, "invalid_value");
+        return false;
+      }
+      const std::string id = message["tool_call_id"].get<std::string>();
+      const auto call = tool_call_names.find(id);
+      if (call == tool_call_names.end() ||
+          std::find(active_tool_calls.begin(), active_tool_calls.end(), id) == active_tool_calls.end() ||
+          !tool_results.insert(id).second) {
+        set_error(res, 400, "tool_call_id must match one unmatched assistant tool call",
+                  "invalid_request_error", "messages.tool_call_id", "invalid_value");
+        return false;
+      }
+      if (message.contains("name") && message["name"].get<std::string>() != call->second) {
+        set_error(res, 400, "tool_call_id must match one unmatched assistant tool call",
+                  "invalid_request_error", "messages.tool_call_id", "invalid_value");
+        return false;
+      }
+      json content;
+      if (!read_message_content(message["content"], content, res, path + ".content")) return false;
+      pending_tool_results.emplace(id, json{{"role", "tool"}, {"content", std::move(content)}});
+      continue;
+    }
+    if (!message.contains("content") || message.size() > 3 ||
+        (message.size() == 3 && (!message.contains("name") || !message["name"].is_string()))) {
+      set_error(res, 400, "messages require role, text content, and optional string name", "invalid_request_error", "messages", "unsupported_value");
+      return false;
+    }
     if (role != "system" && role != "developer" && role != "user" && role != "assistant") {
       set_error(res, 400, "supported message roles: system, developer, user, assistant", "invalid_request_error", "messages.role", "unsupported_value");
       return false;
@@ -1441,36 +2097,21 @@ bool read_messages(const json& body, json& messages, httplib::Response& res) {
     // Qwen's template has no developer role. Map it to system while keeping
     // role ordering; this is an explicit text-only compatibility adaptation.
     if (role == "developer") role = "system";
-    std::string content;
-    const auto& parts = message["content"];
-    if (parts.is_string()) content = parts.get<std::string>();
-    else if (parts.is_array() && !parts.empty()) {
-      for (const auto& part : parts) {
-        if (!part.is_object() || part.size() != 2 ||
-            !part.contains("type") || !part["type"].is_string() ||
-            part["type"] != "text" || !part.contains("text") ||
-            !part["text"].is_string()) {
-          set_error(res, 400, "only text content parts are supported", "invalid_request_error",
-                    "messages.content", "unsupported_value");
-          return false;
-        }
-        content += part["text"].get<std::string>();
-      }
-    } else {
-      set_error(res, 400, "content must be a string or non-empty text-parts array",
-                "invalid_request_error", "messages.content", "unsupported_value");
-      return false;
-    }
-    messages.push_back({{"role", role}, {"content", content}});
+    json content;
+    if (!read_message_content(message["content"], content, res, "messages.content")) return false;
+    messages.push_back({{"role", role}, {"content", std::move(content)}});
   }
+  flush_tool_results();
   return true;
 }
 
 bool read_request_options(const json& body, const Config& cfg, bool& stream, bool& thinking,
                           int& max_tokens, std::vector<std::string>& stops,
-                          bool& include_usage, httplib::Response& res) {
+                          bool& include_usage, pp2sampling::Config& sampling,
+                          httplib::Response& res) {
   stream = false; thinking = true; max_tokens = std::min(32, cfg.context);
   stops.clear(); include_usage = false;
+  sampling = {};
   if (body.contains("model")) {
     if (!body["model"].is_string() || body["model"].get<std::string>() != cfg.model_id) {
       set_error(res, 404, "model not found", "invalid_request_error", "model", "model_not_found");
@@ -1499,13 +2140,48 @@ bool read_request_options(const json& body, const Config& cfg, bool& stream, boo
     }
     max_tokens = body[name].get<int>();
   }
-  if (body.contains("temperature") && !body["temperature"].is_null() &&
-      (!body["temperature"].is_number() || body["temperature"].get<double>() != 0.0)) {
-    set_error(res, 400, "only greedy temperature=0 is supported", "invalid_request_error", "temperature", "unsupported_value"); return false;
+  if (body.contains("temperature") && !body["temperature"].is_null()) {
+    if (!body["temperature"].is_number()) {
+      set_error(res, 400, "temperature must be a number", "invalid_request_error", "temperature", "unsupported_value"); return false;
+    }
+    sampling.temperature = body["temperature"].get<double>();
+    if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0 ||
+        sampling.temperature > 2.0) {
+      set_error(res, 400, "temperature must be finite and in 0..2", "invalid_request_error", "temperature", "unsupported_value"); return false;
+    }
   }
-  if (body.contains("top_p") && !body["top_p"].is_null() &&
-      (!body["top_p"].is_number() || body["top_p"].get<double>() != 1.0)) {
-    set_error(res, 400, "only top_p=1 is supported by greedy decoding", "invalid_request_error", "top_p", "unsupported_value"); return false;
+  if (body.contains("top_p") && !body["top_p"].is_null()) {
+    if (!body["top_p"].is_number()) {
+      set_error(res, 400, "top_p must be a number", "invalid_request_error", "top_p", "unsupported_value"); return false;
+    }
+    sampling.top_p = body["top_p"].get<double>();
+    if (!std::isfinite(sampling.top_p) || sampling.top_p <= 0.0 ||
+        sampling.top_p > 1.0) {
+      set_error(res, 400, "top_p must be finite and in (0,1]", "invalid_request_error", "top_p", "unsupported_value"); return false;
+    }
+  }
+  if (body.contains("top_k") && !body["top_k"].is_null()) {
+    const auto& value = body["top_k"];
+    if (!value.is_number_integer()) {
+      set_error(res, 400, "top_k must be an integer", "invalid_request_error", "top_k", "invalid_type"); return false;
+    }
+    const bool in_range = value.is_number_unsigned()
+        ? value.get<std::uint64_t>() <= static_cast<std::uint64_t>(kVocab)
+        : value.get<std::int64_t>() >= 0 && value.get<std::int64_t>() <= kVocab;
+    if (!in_range) {
+      set_error(res, 400, "top_k must be in 0.." + std::to_string(kVocab), "invalid_request_error", "top_k", "invalid_value"); return false;
+    }
+    sampling.top_k = value.get<std::size_t>();
+  }
+  if (body.contains("seed") && !body["seed"].is_null()) {
+    const auto& value = body["seed"];
+    if (!value.is_number_integer()) {
+      set_error(res, 400, "seed must be an integer", "invalid_request_error", "seed", "invalid_type"); return false;
+    }
+    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
+      set_error(res, 400, "seed must be a non-negative integer", "invalid_request_error", "seed", "invalid_value"); return false;
+    }
+    sampling.seed = value.get<std::uint64_t>();
   }
   if (body.contains("n") && !body["n"].is_null()) {
     const auto& n = body["n"];
@@ -1519,7 +2195,7 @@ bool read_request_options(const json& body, const Config& cfg, bool& stream, boo
   for (const char* name : {"presence_penalty", "frequency_penalty"}) {
     if (body.contains(name) && !body[name].is_null() &&
         (!body[name].is_number() || body[name].get<double>() != 0.0)) {
-      set_error(res, 400, "non-zero penalties require sampling and are unsupported", "invalid_request_error", name, "unsupported_value"); return false;
+      set_error(res, 400, "non-zero penalties are unsupported", "invalid_request_error", name, "unsupported_value"); return false;
     }
   }
   if (body.contains("user") && !body["user"].is_null() && !body["user"].is_string()) {
@@ -1709,6 +2385,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "MODEL ready id=%s eos=%d context=%d upload_sec=%.2f\n", cfg.model_id.c_str(), eos, cfg.context, stats.upload_sec);
 
     Scheduler scheduler(tokenizer, eos, cfg);
+    AdmissionLimiter admission(cfg);
     httplib::Server server;
     server.set_payload_max_length(kMaxBody);
     server.set_keep_alive_timeout(5);
@@ -1762,22 +2439,65 @@ int main(int argc, char** argv) {
       bool include_usage = false;
       std::vector<std::string> stops;
       int max_tokens = 32;
-      if (!read_request_options(body, cfg, stream, thinking, max_tokens, stops, include_usage, res)) { scheduler.rejected(); return; }
+      pp2sampling::Config sampling;
+      if (!read_request_options(body, cfg, stream, thinking, max_tokens, stops,
+                                include_usage, sampling, res)) { scheduler.rejected(); return; }
+      json tools;
+      if (!read_tools(body, tools, res)) { scheduler.rejected(); return; }
       json messages;
       if (!read_messages(body, messages, res)) { scheduler.rejected(); return; }
 
+      std::string user_key;
+      if (cfg.max_inflight_per_user) {
+        const std::string* user = nullptr;
+        if (body.contains("user") && body["user"].is_string())
+          user = &body["user"].get_ref<const std::string&>();
+        user_key = user && !user->empty() ? "user:" + *user : "addr:" + req.remote_addr;
+      }
+      auto admission_result = admission.admit(user_key);
+      if (admission_result.rejection != AdmissionRejection::none) {
+        scheduler.rejected();
+        res.set_header("Retry-After", std::to_string(admission_result.retry_after));
+        if (admission_result.rejection == AdmissionRejection::per_user) {
+          set_error(res, 429, "per-user in-flight request limit exceeded; retry later",
+                    "rate_limit_error", "user", "user_limit_exceeded");
+        } else {
+          set_error(res, 429, "global request rate limit exceeded; retry later",
+                    "rate_limit_error", "", "rate_limit_exceeded");
+        }
+        return;
+      }
+      auto admission_lease = std::move(admission_result.lease);
+
       std::vector<int> prompt;
-      try { prompt = tokenizer.encode(messages, thinking); }
+      try { prompt = tokenizer.encode(messages, thinking, tools); }
       catch (const TokenizerTransportFailure&) {
         scheduler.rejected();
         set_error(res, 503, "tokenizer bridge unavailable; retry later",
                   "server_error", "", "tokenizer_unavailable");
+        retain_lease_until_json_response(res, admission_lease);
         return;
       }
-      catch (const std::exception& e) { scheduler.rejected(); set_error(res, 400, std::string("tokenization/template failed: ") + e.what(), "invalid_request_error", "messages", "invalid_value"); return; }
-      if (prompt.empty()) { scheduler.rejected(); set_error(res, 400, "chat template produced empty prompt", "invalid_request_error", "messages", "invalid_value"); return; }
+      catch (const std::exception& e) {
+        scheduler.rejected();
+        set_error(res, 400, std::string("tokenization/template failed: ") + e.what(),
+                  "invalid_request_error", "messages", "invalid_value");
+        retain_lease_until_json_response(res, admission_lease);
+        return;
+      }
+      if (prompt.empty()) {
+        scheduler.rejected();
+        set_error(res, 400, "chat template produced empty prompt",
+                  "invalid_request_error", "messages", "invalid_value");
+        retain_lease_until_json_response(res, admission_lease);
+        return;
+      }
       if (std::any_of(prompt.begin(), prompt.end(), [](int id) { return id < 0 || id >= kVocab; })) {
-        scheduler.rejected(); set_error(res, 400, "tokenizer returned an ID outside the model vocabulary", "invalid_request_error", "messages", "invalid_value"); return;
+        scheduler.rejected();
+        set_error(res, 400, "tokenizer returned an ID outside the model vocabulary",
+                  "invalid_request_error", "messages", "invalid_value");
+        retain_lease_until_json_response(res, admission_lease);
+        return;
       }
       const std::size_t last_required_position_plus_one =
           prompt.size() + static_cast<std::size_t>(max_tokens) - 1;
@@ -1786,7 +2506,11 @@ int main(int argc, char** argv) {
           : static_cast<std::size_t>(cfg.context);
       if (prompt.size() > static_cast<std::size_t>(cfg.context) ||
           last_required_position_plus_one > max_position_plus_one) {
-        scheduler.rejected(); set_error(res, 400, "prompt plus max_tokens exceeds PP2 context limit " + std::to_string(cfg.context), "invalid_request_error", "max_tokens", "context_length_exceeded"); return;
+        scheduler.rejected();
+        set_error(res, 400, "prompt plus max_tokens exceeds PP2 context limit " + std::to_string(cfg.context),
+                  "invalid_request_error", "max_tokens", "context_length_exceeded");
+        retain_lease_until_json_response(res, admission_lease);
+        return;
       }
 
       static std::atomic<std::uint64_t> sequence{1};
@@ -1794,11 +2518,15 @@ int main(int argc, char** argv) {
       job->id = new_id(sequence.fetch_add(1));
       job->model = cfg.model_id;
       job->prompt = std::move(prompt);
+      job->tools = std::move(tools);
+      job->tool_aware = !job->tools.empty();
       job->max_new_tokens = max_tokens;
+      job->sampling = sampling;
       job->stream = stream;
       job->stops = std::move(stops);
       job->include_usage = include_usage;
       job->created = std::time(nullptr);
+      job->admission_lease = std::move(admission_lease);
       if (!scheduler.enqueue(job)) {
         scheduler.rejected();
         if (job->http_status == 503) {
@@ -1810,6 +2538,7 @@ int main(int argc, char** argv) {
           res.set_header("Retry-After", "1");
           set_error(res, 429, "serving queue is full", "rate_limit_error", "queue", "queue_full");
         }
+        retain_lease_until_json_response(res, job->admission_lease);
         return;
       }
       if (stream) {
@@ -1818,7 +2547,26 @@ int main(int argc, char** argv) {
         // 429/503 rather than a successful stream containing an error event.
         {
           std::unique_lock<std::mutex> lock(job->mutex);
-          job->cv.wait(lock, [&] { return job->admitted || job->done.load(); });
+          bool disconnected = false;
+          while (!job->admitted && !job->done.load()) {
+            lock.unlock();
+            disconnected = req.is_connection_closed();
+            lock.lock();
+            if (disconnected) break;
+            job->cv.wait_for(lock, std::chrono::milliseconds(100),
+                             [&] { return job->admitted || job->done.load(); });
+          }
+          if (disconnected) {
+            // cancel() may synchronously complete a queued continuous job;
+            // never hold Job::mutex across its terminal callback.
+            lock.unlock();
+            scheduler.cancel(job->id);
+            lock.lock();
+            job->cv.wait(lock, [&] { return job->done.load(); });
+            lock.unlock();
+            scheduler.retire(job->id);
+            return;
+          }
           if (!job->admitted && job->http_status != 200) {
             const int status = job->http_status;
             const std::string error = (status == 500 && job->error.empty())
@@ -1828,6 +2576,7 @@ int main(int argc, char** argv) {
             if (status == 429 || status == 503) res.set_header("Retry-After", "1");
             set_error(res, status, error, status == 429 ? "rate_limit_error" : "server_error", "",
                       status == 429 ? "overloaded" : "inference_error");
+            retain_lease_until_json_response(res, job->admission_lease);
             return;
           }
         }
@@ -1871,20 +2620,45 @@ int main(int argc, char** argv) {
       }
 
       std::unique_lock<std::mutex> lock(job->mutex);
-      job->cv.wait(lock, [&] { return job->done.load(); });
+      bool disconnected = false;
+      while (!job->done.load()) {
+        lock.unlock();
+        disconnected = req.is_connection_closed();
+        lock.lock();
+        if (disconnected) break;
+        job->cv.wait_for(lock, std::chrono::milliseconds(100),
+                         [&] { return job->done.load(); });
+      }
+      if (disconnected) {
+        // Keep the job (and admission lease) alive through terminal callback;
+        // cancellation may synchronously finish a queued continuous job.
+        lock.unlock();
+        scheduler.cancel(job->id);
+        lock.lock();
+        job->cv.wait(lock, [&] { return job->done.load(); });
+        lock.unlock();
+        scheduler.retire(job->id);
+        return;
+      }
       const int status = job->http_status;
       const json response = job->response;
       const std::string error = (status == 500 && job->error.empty())
           ? "request finalization failed" : job->error;
       lock.unlock();
       scheduler.retire(job->id);
-      if (status != 200) { res.set_header("Retry-After", "1"); set_error(res, status, error, status == 429 ? "rate_limit_error" : "server_error", "", status == 429 ? "overloaded" : "inference_error"); return; }
-      res.set_content(response.dump(), "application/json");
+      if (status != 200) {
+        res.set_header("Retry-After", "1");
+        set_error(res, status, error, status == 429 ? "rate_limit_error" : "server_error",
+                  "", status == 429 ? "overloaded" : "inference_error");
+      } else {
+        res.set_content(response.dump(), "application/json");
+      }
+      retain_lease_until_json_response(res, job->admission_lease);
     });
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {
       // cpp-httplib calls this handler for any 4xx/5xx response. Preserve
       // structured API errors already set by the request handlers.
-      if (res.body.empty())
+      if (res.body.empty() && res.get_header_value("Content-Type") != "application/json")
         set_error(res, res.status, "route not found", "invalid_request_error", "path", "not_found");
     });
 

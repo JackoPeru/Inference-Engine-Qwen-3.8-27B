@@ -10,17 +10,31 @@ namespace {
 struct Reader {
   const uint8_t* p; const uint8_t* end;
   explicit Reader(const uint8_t* b, const uint8_t* e):p(b),end(e){}
-  void need(size_t n){ if(p+n>end) throw GgufError("GGUF truncated"); }
+  void need(uint64_t n){
+    if(n > static_cast<uint64_t>(end-p)) throw GgufError("GGUF truncated");
+  }
   uint8_t u8(){need(1);return *p++;}
   uint16_t u16(){need(2);uint16_t v;memcpy(&v,p,2);p+=2;return v;}
   uint32_t u32(){need(4);uint32_t v;memcpy(&v,p,4);p+=4;return v;}
   uint64_t u64(){need(8);uint64_t v;memcpy(&v,p,8);p+=8;return v;}
   float f32(){need(4);float v;memcpy(&v,p,4);p+=4;return v;}
   double f64(){need(8);double v;memcpy(&v,p,8);p+=8;return v;}
-  std::string str(){uint64_t n=u64();need((size_t)n);std::string s((char*)p,(size_t)n);p+=n;return s;}
+  std::string str(){
+    const uint64_t length=u64();
+    need(length);
+    const size_t n=static_cast<size_t>(length);
+    std::string s(reinterpret_cast<const char*>(p),n);
+    p+=n;
+    return s;
+  }
   size_t consumed(const uint8_t* base) const { return (size_t)(p-base); }
 };
 uint64_t round_up(uint64_t x, uint64_t a){ return (x + a - 1) / a * a; }
+uint64_t checked_mul(uint64_t lhs, uint64_t rhs, const char* error){
+  if(lhs && rhs > std::numeric_limits<uint64_t>::max() / lhs)
+    throw GgufError(error);
+  return lhs * rhs;
+}
 }
 
 uint32_t ggml_block_size(GgmlType t){
@@ -52,7 +66,7 @@ uint64_t ggml_type_size(GgmlType t){
 uint64_t ggml_row_size(GgmlType t, uint64_t ne00){
   uint32_t blck = ggml_block_size(t);
   if(ne00 % blck != 0) throw GgufError("tensor dim0 not multiple of block size");
-  return ne00 / blck * ggml_type_size(t);
+  return checked_mul(ne00 / blck, ggml_type_size(t), "GGUF row byte size overflow");
 }
 std::string ggml_type_name(GgmlType t){
   switch(t){
@@ -151,10 +165,14 @@ void GgufFile::open(const std::string& fp, bool strict_qwen38){
     ti.type=(GgmlType)(int32_t)r.u32();
     ti.offset=r.u64();
     if(tensor_index.count(ti.name)) throw GgufError("duplicate tensor "+ti.name);
-    ti.n_elements=1; for(uint32_t d=0;d<ti.n_dims;++d){ if(ti.ne[d]==0) throw GgufError("zero dim "+ti.name); ti.n_elements*=ti.ne[d]; }
+    ti.n_elements=1;
+    for(uint32_t d=0;d<ti.n_dims;++d){
+      if(ti.ne[d]==0) throw GgufError("zero dim "+ti.name);
+      ti.n_elements=checked_mul(ti.n_elements, ti.ne[d], "GGUF tensor element count overflow");
+    }
     uint64_t row = ggml_row_size(ti.type, ti.ne[0]);
     uint64_t rows = ti.n_elements / ti.ne[0];
-    ti.n_bytes = row*rows;
+    ti.n_bytes = checked_mul(row, rows, "GGUF tensor byte size overflow");
     tensor_index[ti.name]=tensors.size();
     tensors.push_back(std::move(ti));
   }
@@ -170,8 +188,10 @@ void GgufFile::open(const std::string& fp, bool strict_qwen38){
 void GgufFile::validate_or_throw(uint64_t file_size) const{
   for(auto& t: tensors){
     if(t.offset % alignment != 0) throw GgufError("tensor offset misaligned: "+t.name);
-    __uint128_t end = (__uint128_t)data_offset + t.offset + t.n_bytes;
-    if(end > file_size) throw GgufError("tensor exceeds file: "+t.name);
+    if(data_offset > file_size || t.offset > file_size - data_offset ||
+       t.n_bytes > file_size - data_offset - t.offset){
+      throw GgufError("tensor exceeds file: "+t.name);
+    }
   }
   // overlap check O(n log n)
   std::vector<const GgufTensorInfo*> v; v.reserve(tensors.size());

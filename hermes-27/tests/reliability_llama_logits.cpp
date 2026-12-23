@@ -32,6 +32,8 @@ struct Config {
   int predict = 4;
   int threads = 4;
   int gpu_layers = 0;
+  int prefill_chunk_tokens = 1;
+  bool prefill_chunk_tokens_explicit = false;
   bool gpu_exclusive = false;
   bool check_gguf_only = false;
 };
@@ -70,6 +72,10 @@ bool options(int argc, char** argv, Config& c) {
       c.prompts.push_back(std::move(prompt));
     } else if (opt == "--max-new-tokens") {
       if (!integer(arg, c.predict) || c.predict < 1 || c.predict > 32) return false;
+    } else if (opt == "--prefill-chunk-tokens") {
+      if (!integer(arg, c.prefill_chunk_tokens) ||
+          c.prefill_chunk_tokens < 1 || c.prefill_chunk_tokens > MAX_CTX) return false;
+      c.prefill_chunk_tokens_explicit = true;
     } else if (opt == "--threads") {
       if (!integer(arg, c.threads) || c.threads < 1 || c.threads > 64) return false;
     } else if (opt == "--n-gpu-layers") {
@@ -121,7 +127,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
       "USAGE: reliability_llama_logits --model FILE.gguf --out-dir EMPTY_DIR "
       "--prompt-ids 1,2,3 [--prompt-ids ...] [--max-new-tokens 4] "
-      "[--threads 4] [--n-gpu-layers 0] [--gpu-exclusive]\n"
+      "[--prefill-chunk-tokens 1] [--threads 4] [--n-gpu-layers 0] [--gpu-exclusive]\n"
       "CPU-only header compatibility: --model FILE.gguf --check-gguf-only\n"
       "Requires the same GGUF and numeric prompts as HERMES. No model load on invalid args.\n");
     return 2;
@@ -158,8 +164,8 @@ int main(int argc, char** argv) {
     const auto& ids = c.prompts[index];
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = std::max<int>(128, (int)ids.size() + c.predict - 1);
-    cp.n_batch = 512;
-    cp.n_ubatch = 512;
+    cp.n_batch = std::max(512, c.prefill_chunk_tokens);
+    cp.n_ubatch = std::max(512, c.prefill_chunk_tokens);
     cp.n_seq_max = 1;
     cp.n_threads = c.threads;
     cp.n_threads_batch = c.threads;
@@ -175,12 +181,22 @@ int main(int argc, char** argv) {
       return result == 0;
     };
     bool success = true;
-    for (size_t pos = 0; pos < ids.size(); ++pos) {
-      if (!eval((llama_token)ids[pos])) {
-        std::fprintf(stderr, "BLOCKED: llama.decode failed prompt=%zu pos=%zu\n", index, pos);
+    std::vector<llama_token> prompt_tokens(ids.begin(), ids.end());
+    for (size_t offset = 0; offset < prompt_tokens.size();) {
+      const int n_tokens = (int)std::min(prompt_tokens.size() - offset,
+                                         (size_t)c.prefill_chunk_tokens);
+      llama_batch batch = llama_batch_get_one(prompt_tokens.data() + offset, n_tokens);
+      if (llama_decode(context, batch) != 0) {
+        std::fprintf(stderr,
+                     "BLOCKED: llama.decode failed prompt=%zu prefill_offset=%zu prefill_tokens=%d\n",
+                     index, offset, n_tokens);
         success = false;
         break;
       }
+      if (c.prefill_chunk_tokens_explicit)
+        std::fprintf(stderr, "PREFILL_CHUNK prompt=%zu offset=%zu tokens=%d\n",
+                     index, offset, n_tokens);
+      offset += (size_t)n_tokens;
     }
     std::vector<int> generated;
     const char* reason = "length";

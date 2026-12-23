@@ -1,7 +1,7 @@
 # PP2 bounded KV-ring CUDA continuation beyond absolute position 8191
 
-**Date:** 2026-11-14
-**Ownership:** worker-4, PP2 source and new opt-in tests only
+**Date:** 2026-11-14  
+**Ownership:** worker-4, PP2 source and new opt-in tests only  
 **Status:** implementation complete at source level; **CPU 17/17 PASS**;
 CUDA 12.8 SM120a compile **PASS**, isolated symbol link **PASS**.
 **GPU inference / GGUF numerical correctness / throughput: NOT TESTED.**

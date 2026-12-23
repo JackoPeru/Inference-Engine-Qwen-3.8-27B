@@ -9,7 +9,7 @@ Authentic llama.cpp callback trace: `/tmp/h27-layer0-llama-pos0-prime3/`, token 
 **Only three authentic llama tensors:** `attn_norm-0` FP32 [5120], `linear_attn_qkv_mixed-0` FP32 [10240], `conv_output_silu-0` FP32 [10240]. Previous frozen source-independent CPU stage JSON: `/tmp/h27_w5_layer0_gdn_q8_result.json`, **SHA256 `faed57314848224e9c41514b7ce4d2dd9368a29c28de0f11a53cb5c9c7ff893f`**. New `tests/reliability_layer0_gdn_next_bisect.py` requires exact frozen SHA and capture provenance before computing.
 
 Previously proven comparisons against **real captured llama values** remain:
-
+ 
 | Actual captured stage | Q8_1 CPU RMSE vs llama | BF16 CPU RMSE vs llama | Status |
 | --- | ---: | ---: | --- |
 | `attn_norm-0` | 0 (old GGUF CPU RMS oracle) | — | PASS |

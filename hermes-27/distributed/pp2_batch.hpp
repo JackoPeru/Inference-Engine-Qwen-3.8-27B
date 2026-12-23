@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling.hpp"
 // HERMES-27 P5 batch concorrente PP2 (N richieste, stati separati, overlap pipeline).
 // Ri riuso: pesi upload + kernel esistenti via pp2::decode_step (nessuna duplicazione pesi).
 // DecodeState attuale = 1 richiesta -> qui BatchState = N DecodeState indipendenti
@@ -87,6 +88,7 @@ struct ScheduledRequest {
   std::string id;
   std::vector<int> prompt;
   int max_new_tokens = 1;
+  pp2sampling::Config sampling{};
 };
 
 enum class SubmitCode { accepted, invalid, duplicate, queue_full, stopped, memory_limit };
@@ -185,6 +187,9 @@ struct SchedulerConfig {
   // poisoning. The original callback must remain unacknowledged until its
   // cancellation and borrowed-ID emergency wakeup are committed.
   std::function<void()> callback_before_failure_recovery;
+  // CPU-only destructor-path fault: must not prevent the fixed-capacity,
+  // allocation-free shutdown snapshot or callback worker joins.
+  std::function<void()> shutdown_before_cleanup;
 #endif
   // Synchronous, optional event sink: no callbacks under metadata lock.
   // Must be thread-safe: queued cancellation calls it from the canceller,
@@ -342,6 +347,10 @@ class ContinuousScheduler {
   void poison_callback_delivery(const std::shared_ptr<Job>& job) noexcept;
   void callback_worker_loop() noexcept;
   void stop_callback_workers();
+  // Async terminal ID-generation fence. Caller releases callback_mutex_
+  // before calling this helper: it takes ONLY the scheduler metadata mutex.
+  void acknowledge_terminal_if_drained(const std::shared_ptr<Job>& job) noexcept;
+  void terminal_emit_returned(const std::shared_ptr<Job>& job) noexcept;
   // Called with pump_mutex_ held. Never holds mutex_ across backend calls;
   // callbacks and frees are pump-owned and occur only after wave joins.
   std::size_t tick_parallel(SchedulerClock::time_point now,

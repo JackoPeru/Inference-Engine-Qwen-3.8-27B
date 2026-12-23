@@ -3,8 +3,155 @@
 import argparse
 import codecs
 import json
+import os
+import selectors
+import signal
 import subprocess
 import sys
+import time
+
+
+# gguf_dump is a startup-only helper, not a long-lived service. Keep its
+# subprocess, output and descendants bounded even if its pipe never reaches
+# EOF. The server's tokenizer startup response has its own 15-second timeout.
+GGUF_DUMP_TIMEOUT_SECONDS = 10.0
+GGUF_DUMP_MAX_STDOUT_BYTES = 1024 * 1024
+GGUF_DUMP_MAX_STDERR_BYTES = 64 * 1024
+GGUF_DUMP_TERMINATE_GRACE_SECONDS = 0.4
+
+
+def _live_dump_group_members(pgid):
+    """Best-effort Linux check excluding zombies (which cannot run/write)."""
+    live = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdecimal():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat", encoding="ascii") as status:
+                # 'comm' is parenthesized and may contain spaces/parentheses.
+                fields = status.read().rsplit(") ", 1)[1].split()
+            if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                live.append(int(entry.name))
+        except (FileNotFoundError, PermissionError, ValueError, IndexError):
+            continue  # A proc entry can disappear between list and read.
+    return live
+
+
+def _stop_owned_dump_group(process):
+    """On failure, terminate only the child process group we created.
+
+    Keep the group leader unreaped until after signalling, preventing PID
+    reuse while the group is addressed. SIGKILL is a last resort *only* for
+    remaining live members after the SIGTERM grace period.
+    """
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + GGUF_DUMP_TERMINATE_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if not _live_dump_group_members(process.pid):
+            break
+        time.sleep(0.02)
+    if _live_dump_group_members(process.pid):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    # The immediate child is always reaped even if the exception originated
+    # from the output reader rather than from an ordinary timeout.
+    try:
+        process.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        # If /proc is unavailable or a process ignores TERM, fence the *same*
+        # group as the final emergency path, then reap its leader.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            # A task stuck in uninterruptible kernel sleep cannot be forcibly
+            # reaped in userspace; never make this cleanup wait unbounded.
+            pass
+
+
+def load_gguf_chat_template(gguf_dump, model):
+    """Read the real gguf_dump template with one deadline and bounded pipes.
+
+    No shell, no inherited stdin, and one independently owned process group;
+    no arbitrary system process can be signalled. Descendants inheriting the
+    stdout/stderr descriptors cannot keep this startup transaction pending.
+    """
+    command = [gguf_dump, model, "--chat-template"]
+    started = time.monotonic()
+    deadline = started + GGUF_DUMP_TIMEOUT_SECONDS
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, close_fds=True, start_new_session=True,
+    )
+    output = {"stdout": bytearray(), "stderr": bytearray()}
+    limits = {"stdout": GGUF_DUMP_MAX_STDOUT_BYTES,
+              "stderr": GGUF_DUMP_MAX_STDERR_BYTES}
+    leader_reaped = False
+    try:
+        with selectors.DefaultSelector() as events:
+            for name in ("stdout", "stderr"):
+                pipe = getattr(process, name)
+                os.set_blocking(pipe.fileno(), False)
+                events.register(pipe, selectors.EVENT_READ, name)
+            while events.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("gguf_dump chat template timed out")
+                ready = events.select(remaining)
+                if not ready:
+                    raise TimeoutError("gguf_dump chat template timed out")
+                for key, _ in ready:
+                    name = key.data
+                    # One extra byte is enough to detect over-limit output.
+                    length = min(65536, limits[name] - len(output[name]) + 1)
+                    try:
+                        data = os.read(key.fileobj.fileno(), length)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        events.unregister(key.fileobj)
+                    else:
+                        output[name].extend(data)
+                        if len(output[name]) > limits[name]:
+                            raise ValueError(f"gguf_dump {name} exceeded size limit")
+        # Wait until the group leader has actually exited WITHOUT reaping it:
+        # this fences a race where a still-running leader forks a descendant
+        # after an earlier group scan. WNOWAIT keeps its PID/PGID reserved.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("gguf_dump chat template timed out")
+            child_exit = os.waitid(os.P_PID, process.pid,
+                                   os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if child_exit is not None:
+                break
+            time.sleep(min(0.01, remaining))
+        if any(pid != process.pid for pid in _live_dump_group_members(process.pid)):
+            raise RuntimeError("gguf_dump left an active process-group descendant")
+        returncode = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        leader_reaped = True
+        if returncode != 0:
+            stderr = output["stderr"].decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gguf_dump failed (exit {returncode}): {stderr}")
+        return output["stdout"].decode("utf-8")
+    except BaseException:
+        # After wait() reaps the leader its PID can be reused. Never signal
+        # that numeric group ID again; any live descendants were explicitly
+        # excluded before the wait and would have triggered earlier cleanup.
+        if not leader_reaped:
+            _stop_owned_dump_group(process)
+        raise
+    finally:
+        process.stdout.close()
+        process.stderr.close()
 
 
 def bytelevel_alphabet():
@@ -85,9 +232,7 @@ def main():
 
         tokenizer = Tokenizer.from_file(args.tokenizer)
         streaming_config = prepare_incremental(tokenizer, args.tokenizer)
-        template_text = subprocess.check_output(
-            [args.gguf_dump, args.model, "--chat-template"], text=True
-        )
+        template_text = load_gguf_chat_template(args.gguf_dump, args.model)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
 
         def raise_exception(message):
@@ -105,11 +250,14 @@ def main():
         try:
             req = json.loads(line)
             if req.get("op") == "encode":
-                prompt = template.render(
-                    messages=req["messages"],
-                    add_generation_prompt=True,
-                    enable_thinking=req.get("thinking", True),
-                )
+                render_args = {
+                    "messages": req["messages"],
+                    "add_generation_prompt": True,
+                    "enable_thinking": req.get("thinking", True),
+                }
+                if req.get("tools"):
+                    render_args["tools"] = req["tools"]
+                prompt = template.render(**render_args)
                 result = {"ids": tokenizer.encode(prompt, add_special_tokens=False).ids}
             elif req.get("op") == "decode":
                 result = {"text": tokenizer.decode(req["ids"], skip_special_tokens=True)}

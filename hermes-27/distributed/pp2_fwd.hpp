@@ -83,6 +83,8 @@ struct DecodeState {
   // never be resumed: GPU0/GPU1 GDN/conv/KV mutations cannot be rolled back.
   bool sliding_kv_enabled = false;
   bool sliding_kv_poisoned = false;
+  // Legacy synchronous decode cannot roll back recurrent/cache mutations.
+  bool synchronous_decode_poisoned = false;
 };
 
 // Experimental bounded 8192-token attention WINDOW (not unlimited history).
@@ -101,6 +103,18 @@ inline constexpr int SLIDING_KV_ABSOLUTE_POSITION_LIMIT = 1 << 20;
 // Uses legacy raw-GGUF GEMV by default; BF16 projection is separate opt-in.
 // This API has not been cleared for production until full-GGUF parity gates.
 std::vector<float> prefill_into_decode_state(
+    const std::vector<int>& ids, DecodeState& ds, Stats& st, std::string& err,
+    std::vector<float>* h_last_out = nullptr);
+
+// EXPLICIT OPT-IN seeded prefill for an untouched T=1..64 DecodeState.
+// Identical GDN S/CS and full-attention K/V seeding to the full-logits API,
+// but materializes only the final token's logits[VOC] (not T*VOC).
+// Experimental HERMES_PP2_PREFILL_BF16=1 is rejected: its quality gate
+// requires the full T*VOC reference and candidate logits.
+// Owned-request failures poison/free the state; a busy/uninitialized state
+// returns without destroying another owner's state, as in the full-logits API.
+// No serving or scheduler dispatch uses this API until separately wired.
+std::vector<float> prefill_into_decode_state_last_logits(
     const std::vector<int>& ids, DecodeState& ds, Stats& st, std::string& err,
     std::vector<float>* h_last_out = nullptr);
 

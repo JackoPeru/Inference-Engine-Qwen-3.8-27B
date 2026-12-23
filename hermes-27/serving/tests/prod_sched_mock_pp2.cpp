@@ -45,6 +45,25 @@ std::vector<int> fake_ids() {
   while (std::getline(line, field, ',')) ids.push_back(std::stoi(field));
   return ids.empty() ? std::vector<int>{100} : ids;
 }
+
+std::vector<int> sampling_ids() {
+  const char* value = std::getenv("FAKE_SAMPLING_IDS");
+  if (!value) return {100, 101, 102};
+  std::istringstream line(value);
+  std::string field;
+  std::vector<int> ids;
+  while (std::getline(line, field, ',')) ids.push_back(std::stoi(field));
+  return ids.size() >= 3 ? ids : std::vector<int>{100, 101, 102};
+}
+
+void set_sampling_logits(float* logits) {
+  const auto ids = sampling_ids();
+  constexpr float scores[] = {3.0f, 2.0f, 1.0f};
+  for (std::size_t i = 0; i < 3; ++i) {
+    if (ids[i] >= 0 && ids[i] < 248320)
+      logits[static_cast<std::size_t>(ids[i])] = scores[i];
+  }
+}
 }
 
 namespace pp2 {
@@ -115,7 +134,8 @@ std::vector<float> decode_step(int, DecodeState& state, long position,
     return {};
   }
   std::vector<float> logits(248320, -100.0f);
-  logits[static_cast<std::size_t>(token)] = 100.0f;
+  if (std::getenv("FAKE_SAMPLING_LOGITS")) set_sampling_logits(logits.data());
+  else logits[static_cast<std::size_t>(token)] = 100.0f;
   const int delay = env_integer("FAKE_STEP_MS", 8);
   if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
   return logits;
@@ -138,6 +158,7 @@ std::vector<float> prefill_into_decode_state(
   }
   if (h_last_out) h_last_out->clear();
   const auto scripted = fake_ids();
+  const bool sampling = std::getenv("FAKE_SAMPLING_LOGITS") != nullptr;
   constexpr std::size_t vocab = 248320;
   std::vector<float> logits(ids.size() * vocab, -100.0f);
   for (std::size_t position = 0; position < ids.size(); ++position) {
@@ -147,7 +168,8 @@ std::vector<float> prefill_into_decode_state(
       decode_free(state);
       return {};
     }
-    logits[position * vocab + static_cast<std::size_t>(result)] = 100.0f;
+    if (sampling) set_sampling_logits(logits.data() + position * vocab);
+    else logits[position * vocab + static_cast<std::size_t>(result)] = 100.0f;
   }
   if (std::getenv("FAKE_PREFILL_NONFINITE")) {
     logits[(ids.size() - 1) * vocab] = std::numeric_limits<float>::quiet_NaN();

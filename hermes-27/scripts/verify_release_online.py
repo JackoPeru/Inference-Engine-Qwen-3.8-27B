@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from reliability_core import (GateBlocked, GateFailure, RunReport, chat_payload,
                               metric_values, nvidia_vram, request, require,
                               sse_request, validate_chat, validate_sse, vram_from_metrics)
+from verify_release_summary import _memory_growth, _online_detail, _vram_pair
 
 UNICODE = (
     "Italiano: caffè, perché, più, città.",
@@ -70,12 +71,13 @@ class OnlineGate:
             ("unknown-route", "/unknown/reliability", None, None, "GET", 404, "not_found"),
             ("model-404", "/v1/chat/completions",
              {**base, "model": "__nonexistent__"}, None, "POST", 404, "model_not_found"),
-            ("tools-reject", "/v1/chat/completions",
-             {**base, "tools": []}, None, "POST", 400, "unsupported_parameter"),
-            ("sample-reject", "/v1/chat/completions",
-             {**base, "temperature": .7}, None, "POST", 400, "unsupported_value"),
+            ("response-format-reject", "/v1/chat/completions",
+             {**base, "response_format": {"type": "json_object"}},
+             None, "POST", 400, "unsupported_parameter"),
+            ("temperature-out-of-range", "/v1/chat/completions",
+             {**base, "temperature": 2.01}, None, "POST", 400, "unsupported_value"),
             ("top-p-reject", "/v1/chat/completions",
-             {**base, "top_p": .9}, None, "POST", 400, "unsupported_value"),
+             {**base, "top_p": 0}, None, "POST", 400, "unsupported_value"),
             ("token-limit-overflow", "/v1/chat/completions",
              {**base, "max_tokens": 4294967297}, None, "POST", 400, "invalid_value"),
             ("token-limit-zero", "/v1/chat/completions",
@@ -83,10 +85,10 @@ class OnlineGate:
             ("double-token-limit", "/v1/chat/completions",
              {**base, "max_completion_tokens": 1}, None, "POST", 400, "invalid_value"),
             ("bad-role", "/v1/chat/completions",
-             {**base, "messages": [{"role": "tool", "content": "x"}]},
+             {**base, "messages": [{"role": "unknown", "content": "x"}]},
              None, "POST", 400, "unsupported_value"),
             ("bad-content", "/v1/chat/completions",
-             {**base, "messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]},
+             {**base, "messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]},
              None, "POST", 400, "unsupported_value"),
             ("empty-messages", "/v1/chat/completions",
              {**base, "messages": []}, None, "POST", 400, "invalid_value"),
@@ -201,6 +203,9 @@ class OnlineGate:
         return {"statuses": statuses, "retry_after_verified": True}
 
     def concurrency(self, n: int, repeats: int) -> dict:
+        require(type(n) is int and n in (1, 2, 4, 8), "concurrency N must be 1, 2, 4, or 8")
+        require(type(repeats) is int and repeats >= 2,
+                "release concurrency gate requires at least two repeats")
         prompts = [
             f"QA isolation key={i} group={n}. Reply with a short factual statement. "
             f"Unicode marker={UNICODE[i % len(UNICODE)]}" for i in range(n)
@@ -221,17 +226,23 @@ class OnlineGate:
                 start.set()
                 # Avoid swallowing worker exceptions as an apparent pass.
                 completed = [f.result(timeout=self.timeout * (n + 1)) for f in futures]
+            require(len(completed) == n, f"N={n} repeat={rep}: incomplete request batch")
             for i, response, duration in completed:
                 require(response == baseline[i],
                         f"N={n} repeat={rep} request={i}: different text/reason/tokens "
                         f"serial={baseline[i]!r} concurrent={response!r}")
                 latencies.append(duration)
             self.assert_drained()
-        return {"N": n, "repeats": repeats, "requests": n * repeats,
-                "p50_latency_seconds": round(statistics.median(latencies), 3),
-                "p95_latency_seconds": round(sorted(latencies)[
-                    max(0, math.ceil(.95 * len(latencies)) - 1)], 3),
-                "deterministic_text_isolation": True}
+        require(len(latencies) == n * repeats,
+                f"N={n}: completed {len(latencies)}/{n * repeats} concurrent requests")
+        result = {"N": n, "repeats": repeats, "requests": len(latencies),
+                  "p50_latency_seconds": round(statistics.median(latencies), 3),
+                  "p95_latency_seconds": round(sorted(latencies)[
+                      max(0, math.ceil(.95 * len(latencies)) - 1)], 3),
+                  "deterministic_text_isolation": True}
+        state, message = _online_detail(f"concurrency-N{n}", result)
+        require(state == "PASS", message)
+        return result
 
     def assert_drained(self):
         for attempt in range(15):
@@ -242,30 +253,42 @@ class OnlineGate:
         raise GateFailure(f"jobs did not drain: {current}")
 
     def memory(self, cycles: int, mib: int):
+        require(type(cycles) is int and cycles >= 2,
+                "release VRAM gate requires at least two consecutive cycles")
+        require(type(mib) is int and 0 <= mib <= 128,
+                "memory growth tolerance must be an integer in 0..128 MiB")
+        require(getattr(self.a, "concurrency", None) == [1, 2, 4, 8],
+                "release VRAM gate requires N=1,2,4,8")
+
+        def checked_pair(values, source):
+            state, message, pair = _vram_pair(values, source)
+            if state == "BLOCKED":
+                raise GateBlocked(message)
+            require(state == "PASS", message)
+            return pair
+
         self.query("VRAM warmup: answer one word.", max_tokens=1)
         self.assert_drained()
         first = self.metrics()
-        v0 = vram_from_metrics(first)
-        external0 = nvidia_vram()
+        v0 = checked_pair(vram_from_metrics(first), "warm baseline metrics")
+        external0 = checked_pair(nvidia_vram(), "warm baseline nvidia-smi")
         checkpoints = []
         for rep in range(cycles):
             for n in (1, 2, 4, 8):
-                if n not in self.a.concurrency:
-                    continue
                 # Use already-validated workload path, and all iterations check
                 # quiescent persistent state (not transient peak VRAM).
-                self.concurrency(n, 1)
+                self.concurrency(n, 2)
             v = vram_from_metrics(self.metrics())
             external = nvidia_vram()
+            state, message = _memory_growth(v0, external0, v, external, mib, rep + 1)
+            if state == "BLOCKED":
+                raise GateBlocked(message)
+            require(state == "PASS", message)
             checkpoints.append({"cycle": rep + 1, "metrics_mib": v, "smi_mib": external})
-            for i in range(2):
-                require(v[i] - v0[i] <= mib,
-                        f"GPU{i} metrics leak/growth {v[i] - v0[i]}MiB > {mib}MiB")
-                require(external[i] - external0[i] <= mib,
-                        f"GPU{i} nvidia-smi growth {external[i] - external0[i]}MiB > {mib}MiB")
-        return {"warm_baseline_metrics_mib": v0, "warm_baseline_smi_mib": external0,
-                "checkpoints": checkpoints, "growth_tolerance_mib": mib,
-                "note": "steady-state only; does not bound transient peaks"}
+        result = {"warm_baseline_metrics_mib": v0, "warm_baseline_smi_mib": external0,
+                  "checkpoints": checkpoints, "growth_tolerance_mib": mib,
+                  "note": "idle/steady-state readings after each completed cycle; not transient peak measurements"}
+        return result
 
     def contexts(self, filename: Path):
         if not filename.is_file():
@@ -320,6 +343,14 @@ def main():
     if (a.concurrency != [1, 2, 4, 8] or a.repeats < 1 or
             a.memory_cycles < 1 or a.timeout <= 0 or a.memory_tolerance_mib < 0):
         p.error("release gate requires N=1,2,4,8; positive repeats/cycles/timeout")
+    if a.gpu_exclusive and not a.backpressure_only:
+        if a.repeats < 2:
+            p.error("--repeats must be at least 2 for release concurrency checks")
+        if not a.skip_memory:
+            if a.memory_cycles < 2:
+                p.error("--memory-cycles must be at least 2 for the release VRAM gate")
+            if a.memory_tolerance_mib > 128:
+                p.error("--memory-tolerance-mib cannot exceed 128")
     report = RunReport("hermes27-online-v1", {
         "url": a.base_url, "model": a.model, "concurrency": a.concurrency,
         "repeats": a.repeats, "gpu_exclusive_approved": a.gpu_exclusive

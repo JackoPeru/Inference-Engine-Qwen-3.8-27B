@@ -12,9 +12,12 @@ import unittest
 class FullPrefillShape(unittest.TestCase):
     binary: Path
 
-    def invoke(self, shape: str) -> subprocess.CompletedProcess[str]:
+    def invoke(self, shape: str, decode_shape: str | None = None) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["HERMES_TEST_PREFILL_SHAPE"] = shape
+        env.pop("HERMES_TEST_DECODE_SHAPE", None)
+        if decode_shape is not None:
+            env["HERMES_TEST_DECODE_SHAPE"] = decode_shape
         return subprocess.run([
             str(self.binary), "--model", "/no-real-model-loaded.gguf",
             "--prompt-ids", "6205,161421", "--max-new-tokens", "1",
@@ -44,6 +47,22 @@ class FullPrefillShape(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("decode init failed", result.stderr)
         self.assertNotIn("unexpected full-prefill logits count", result.stderr)
+
+    def test_short_decode_logits_fail_before_comparison(self):
+        result = self.invoke("exact", "short")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("prefill compare failed: unexpected logits size", result.stderr)
+        self.assertNotIn("VERIFY", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_exact_decode_logits_verify_and_generate(self):
+        result = self.invoke("exact", "exact")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VERIFY prompt=0 full_prefill", result.stderr)
+        self.assertIn(" PASS", result.stderr)
+        self.assertEqual(result.stdout,
+                         '{"prompt_index":0,"prompt_ids":[6205,161421],'
+                         '"generated_token_ids":[0],"stop_reason":"length"}\n')
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ class GenerateSlidingArgsCPU(unittest.TestCase):
     def test_decode_failure_closes_once_without_json_success(self) -> None:
         for env_error, marker in (
             ("HERMES_TEST_FAIL_STEP", "MOCK_INJECTED_STEP_FAILURE"),
-            ("HERMES_TEST_BAD_LOGITS", "greedy selection failed"),
+            ("HERMES_TEST_BAD_LOGITS", "token selection failed"),
         ):
             with self.subTest(error=env_error):
                 result = self.invoke(

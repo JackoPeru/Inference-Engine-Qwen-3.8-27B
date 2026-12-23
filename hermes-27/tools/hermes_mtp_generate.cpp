@@ -8,6 +8,7 @@
 // hermes_mtp/hermes_pp2 libraries. No changes to production CMake required.
 #include "pp2_fwd.hpp"
 #include "mtp_gpu.hpp"
+#include "mtp_hidden_verify.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -60,7 +61,7 @@ void usage(FILE* out){
     "Every MTP proposal is compared with authoritative PP2 logits. A rejection\n"
     "selects the target token and continues with committed target state.\n"
     "--compare-target-only independently replays the whole generated sequence.\n"
-    "--verify-rollback checks draft KV rewind/replay on first generated token.\n"
+    "--verify-rollback requires one draft KV rewind/replay per prompt.\n"
     "Context limit 8192; no batch speculative target state commit API yet.\n");
 }
 bool parse_int(std::string_view v,int& out){
@@ -158,15 +159,6 @@ bool checked_argmax(const std::vector<float>& logits,int& idx,std::string& err){
   }
   return idx>=0;
 }
-bool hidden_from_decode(const pp2::DecodeState& ds,std::vector<float>& hidden,std::string& err){
-  if(!ds.inited || !ds.x1buf){err="no public PP2 x1buf hidden";return false;}
-  hidden.resize(HID);
-  cudaError_t e=cudaSetDevice(1);
-  if(e==cudaSuccess)e=cudaMemcpy(hidden.data(),ds.x1buf,HID*4,cudaMemcpyDeviceToHost);
-  if(e!=cudaSuccess){err="PP2 x1buf copy: "+std::string(cudaGetErrorString(e));return false;}
-  for(float v:hidden)if(!std::isfinite(v)){err="PP2 hidden non-finite";return false;}
-  return true;
-}
 struct ManagedStates{
   pp2::DecodeState target{};
   mtp_gpu::MtpState draft{};
@@ -213,6 +205,13 @@ bool generate(const std::vector<int>& prompt,const Options& opts,int eos,
   if(!pp2::decode_init(st.target,err,capacity))return false;
   if(opts.mtp && !mtp_gpu::init(st.draft,err,capacity))return false;
   std::vector<float> previous_hidden, current_hidden, logits;
+  bool rollback_pending=opts.verify_rollback;
+  auto verify_first_draft=[&](int token,long pos,const std::vector<float>& proposal){
+    if(!rollback_pending)return true;
+    if(!compare_roll_back(st.draft,previous_hidden,token,pos,proposal,err))return false;
+    rollback_pending=false;
+    return true;
+  };
   const auto seed_start=std::chrono::steady_clock::now();
   for(size_t t=0;t<prompt.size();++t){
     std::vector<float> proposal;
@@ -223,13 +222,14 @@ bool generate(const std::vector<int>& prompt,const Options& opts,int eos,
       if(proposal.empty()){
         err="MTP seed pos="+std::to_string(t)+": "+err;return false;
       }
+      if(!verify_first_draft(prompt[t],(long)t,proposal))return false;
     }
     logits=pp2::decode_step(prompt[t],st.target,(long)t,err);
     if(logits.empty()){err="PP2 seed pos="+std::to_string(t)+": "+err;return false;}
     int teacher=-1;
     if(!checked_argmax(logits,teacher,err))return false;
     if(opts.mtp){
-      if(!hidden_from_decode(st.target,current_hidden,err))return false;
+      if(!mtp_verify::capture_hidden(st.target,current_hidden,err))return false;
       if(t>0){
         int draft_tok=-1;
         if(!checked_argmax(proposal,draft_tok,err))return false;
@@ -253,14 +253,13 @@ bool generate(const std::vector<int>& prompt,const Options& opts,int eos,
     const float* last=reference.data()+(prompt.size()-1)*(size_t)VOC;
     for(int i=0;i<VOC;++i)logit_delta=std::max(logit_delta,
         std::abs((double)logits[(size_t)i]-last[i]));
-    for(int i=0;i<HID;++i)hidden_delta=std::max(hidden_delta,
-        std::abs((double)previous_hidden[(size_t)i]-full_hidden[(size_t)i]));
+    if(!mtp_verify::verify_prefill_hidden(full_hidden,previous_hidden,hidden_delta,err))return false;
     std::fprintf(stderr,"VERIFY prefill-hidden prompt=%zu max_hidden=%.7g max_logit=%.7g\n",
                  pi,hidden_delta,logit_delta);
     int a=-1,b=-1;std::vector<float> final(last,last+VOC);
     if(!checked_argmax(logits,a,err)||!checked_argmax(final,b,err))return false;
-    if(a!=b || logit_delta>2e-3 || hidden_delta>5e-3){
-      err="PP2 public x1buf hidden differs from prefill reference";return false;
+    if(a!=b || logit_delta>2e-3){
+      err="PP2 output logits differ from prefill reference";return false;
     }
   }
 
@@ -280,8 +279,7 @@ bool generate(const std::vector<int>& prompt,const Options& opts,int eos,
       result.mtp_ms+=std::chrono::duration<double,std::milli>(
           std::chrono::steady_clock::now()-t0).count();
       if(proposal.empty()){err="MTP generation pos="+std::to_string(pos)+": "+err;return false;}
-      if(opts.verify_rollback && step==0 &&
-         !compare_roll_back(st.draft,previous_hidden,current,pos,proposal,err))return false;
+      if(!verify_first_draft(current,pos,proposal))return false;
     }
     const auto verify_start=std::chrono::steady_clock::now();
     logits=pp2::decode_step(current,st.target,pos,err);
@@ -295,11 +293,15 @@ bool generate(const std::vector<int>& prompt,const Options& opts,int eos,
       result.accepted_gen+=(draft_tok==teacher);
       std::fprintf(stderr,"MTP verify pos=%ld candidate=%d teacher=%d %s\n",
           pos,draft_tok,teacher,draft_tok==teacher?"ACCEPT":"REJECT");
-      if(!hidden_from_decode(st.target,previous_hidden,err))return false;
+      if(!mtp_verify::capture_hidden(st.target,previous_hidden,err))return false;
     }
   }
   result.generation_ms=std::chrono::duration<double,std::milli>(
       std::chrono::steady_clock::now()-gen_start).count();
+  if(rollback_pending){
+    err="--verify-rollback requires a draft step, but this prompt performed no draft steps";
+    return false;
+  }
   return true;
 }
 
